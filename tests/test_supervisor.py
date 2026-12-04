@@ -94,8 +94,12 @@ class _FakeProcess:
         return 0
 
 
-def _supervisor(
-    *, log_ffmpeg_stderr: bool = False, audio_window: float | None = None, **waits: float
+def _supervisor(  # noqa: PLR0913 - one keyword per knob the tests turn
+    *,
+    log_ffmpeg_stderr: bool = False,
+    audio_window: float | None = None,
+    decrypt_encrypted_video: bool | None = None,
+    **waits: float,
 ) -> Supervisor:
     options: dict[str, object] = {
         "username": "user@example.com",
@@ -105,6 +109,10 @@ def _supervisor(
         "log_ffmpeg_stderr": log_ffmpeg_stderr,
         **waits,
     }
+    if audio_window is not None:
+        options["audio_window"] = audio_window
+    if decrypt_encrypted_video is not None:
+        options["decrypt_encrypted_video"] = decrypt_encrypted_video
     if audio_window is not None:
         options["audio_window"] = audio_window
     config = BridgeConfig.from_options(options)
@@ -252,3 +260,72 @@ def test_a_wait_reaches_the_proxy_only_when_it_is_set(
     passed._start(passed._proxies[0])
     command = captured["command"]
     assert command[command.index(flag) + 1] == "45"
+
+
+@pytest.mark.parametrize("decrypt", [False, True])
+def test_the_media_key_file_reaches_the_proxy_only_when_decryption_is_on(
+    monkeypatch: pytest.MonkeyPatch, decrypt: bool
+) -> None:
+    """The option is tri-state in the config and boolean on the command line: the flag
+    is passed exactly when the user turned the feature on, and the key file with it."""
+    captured: dict[str, list[str]] = {}
+
+    def fake_popen(command: list[str]) -> _FakeProcess:
+        captured["command"] = command
+        return _FakeProcess()
+
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", fake_popen)
+    supervisor = _supervisor(decrypt_encrypted_video=decrypt)
+    supervisor._start(supervisor._proxies[0])
+
+    assert ("--media-key-file" in captured["command"]) is decrypt
+
+
+def test_a_failed_key_fetch_never_takes_the_add_on_down(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One camera's cloud trouble must not kill the streams of all the others."""
+    caplog.set_level(logging.ERROR)
+
+    def fake_popen(command: list[str]) -> _FakeProcess:
+        return _FakeProcess()
+
+    def exploding_ensure(*_args: object, **_kwargs: object) -> str | None:
+        raise ConnectionError("the cloud is gone")
+
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        supervisor_module, "read_token_file", lambda _path: {"session_id": "fake"}
+    )
+    supervisor = _supervisor(decrypt_encrypted_video=True)
+    monkeypatch.setattr(supervisor._media_keys, "ensure", exploding_ensure)
+
+    supervisor._start(supervisor._proxies[0])  # must not raise
+
+    assert any(
+        "fetching its media key failed" in record.getMessage() for record in caplog.records
+    )
+
+
+def test_no_stored_token_means_no_key_request_and_a_saying_so(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Without a token there is nothing to ask the cloud with; the log says it."""
+    caplog.set_level(logging.WARNING)
+
+    def fake_popen(command: list[str]) -> _FakeProcess:
+        return _FakeProcess()
+
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", fake_popen)
+    supervisor = _supervisor(decrypt_encrypted_video=True)
+    asked: list[str] = []
+    monkeypatch.setattr(
+        supervisor_module, "EzvizClient", lambda **_kwargs: asked.append("made") or object()
+    )
+
+    supervisor._start(supervisor._proxies[0])
+
+    assert asked == [], "no client may be built without a stored token"
+    assert any(
+        "media key cannot be asked for" in record.getMessage() for record in caplog.records
+    )

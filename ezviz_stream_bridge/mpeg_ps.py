@@ -237,16 +237,20 @@ class ProgramStreamInspector:
                 self._usable = None
 
 
-def _pes_payload(packet: bytes) -> bytes:  # noqa: PLR2004 - PES field values are protocol constants
-    """Return elementary bytes from an MPEG-2 or MPEG-1 PES packet."""
+def _pes_payload_bounds(packet: bytes) -> tuple[int, int] | None:  # noqa: PLR2004 - PES field values are protocol constants
+    """The [start, end) of the elementary bytes inside an MPEG-2 or MPEG-1 PES packet.
+
+    The same walk `_pes_payload` does, but as a splice range: the decryptor replaces
+    bytes in place and needs to know where, rather than getting a copy.
+    """
     if len(packet) < 6:
-        return b""
+        return None
     position = 6
     if position >= len(packet):
-        return b""
+        return None
     if packet[position] & 0xC0 == 0x80:
         if len(packet) < 9:
-            return b""
+            return None
         position = 9 + packet[8]
     else:
         while position < len(packet) and packet[position] == 0xFF:
@@ -254,7 +258,7 @@ def _pes_payload(packet: bytes) -> bytes:  # noqa: PLR2004 - PES field values ar
         if position < len(packet) and packet[position] & 0xC0 == 0x40:
             position += 2
         if position >= len(packet):
-            return b""
+            return None
         flag = packet[position] >> 4
         if flag == 0x02:
             position += 5
@@ -262,7 +266,17 @@ def _pes_payload(packet: bytes) -> bytes:  # noqa: PLR2004 - PES field values ar
             position += 10
         elif packet[position] == 0x0F:
             position += 1
-    return packet[position:] if position <= len(packet) else b""
+    if position > len(packet):
+        return None
+    return position, len(packet)
+
+
+def _pes_payload(packet: bytes) -> bytes:  # noqa: PLR2004 - PES field values are protocol constants
+    """Return elementary bytes from an MPEG-2 or MPEG-1 PES packet."""
+    bounds = _pes_payload_bounds(packet)
+    if bounds is None:
+        return b""
+    return packet[bounds[0] : bounds[1]]
 
 
 def _next_system_start(data: bytes | bytearray, offset: int) -> int:  # noqa: PLR2004 - start-code IDs are protocol constants

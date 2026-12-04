@@ -57,11 +57,34 @@ _LOGGER = logging.getLogger(__name__)
 # any downstream timeout that matters and costs two syscalls per second per connection.
 PEER_POLL_INTERVAL = 0.5
 
-# How long a new VTM session is withheld after a "camera timeout". A timeout means the
-# camera went offline mid-stream and is back to sleep; opening a session the instant the
-# consumer reconnects would wake it again seconds after it just fell asleep -- the loop
-# that flattens a battery camera. 0 disables the cooldown.
+# How long a new VTM session is withheld after a wake-up that did not deliver. A timeout
+# means the camera went offline mid-stream and is back to sleep; no video within the budget
+# means it never woke at all. Either way, opening a session the instant the consumer
+# reconnects would knock on a sleeping camera again -- the loop that flattens a battery
+# doorbell. The cooldown grows with each consecutive failure and resets on the first frame
+# that actually arrives. 0 disables the cooldown.
 TIMEOUT_COOLDOWN = 30.0
+# The cap of that growth: 30 s, 60 s, 120 s, 240 s, then 300 s for as long as the camera
+# stays undeliverable. A camera that keeps failing needs minutes of peace, not a knock
+# every half minute.
+MAX_WAKE_COOLDOWN = 300.0
+# 2**20 cooldowns outlast any outage the doubling can reach; the clamp keeps the
+# exponent from overflowing the float conversion on a very long one.
+_WAKE_DOUBLING_CAP = 20
+
+
+def _cooldown_duration(base: float, failures: int) -> float:
+    """The pause for consecutive failed wake-ups: doubling from the configured base.
+
+    The cap is a ceiling on the *doubling*, never a shortening of the base itself -- a
+    configured cooldown above the cap is the user's own decision, honoured as it always
+    was. The exponent is clamped so a camera that stays undeliverable for weeks cannot
+    overflow the arithmetic and disarm the very cooldown that protects it.
+    """
+    return min(
+        base * 2 ** min(failures - 1, _WAKE_DOUBLING_CAP),
+        max(MAX_WAKE_COOLDOWN, base),
+    )
 CLIENT_WRITE_TIMEOUT = 5.0
 
 # How long a proxy that is stepping aside for a new login waits for its other streams to tear
@@ -93,6 +116,7 @@ class ProxyServer(ThreadingHTTPServer):
         max_stream_duration: float = 0,
         ffmpeg_stderr: bool = False,
         audio_window: float = DEFAULT_AUDIO_WINDOW,
+        media_key: str | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -104,10 +128,14 @@ class ProxyServer(ThreadingHTTPServer):
         self.timeout_cooldown = timeout_cooldown
         self.ffmpeg_stderr = ffmpeg_stderr
         self.audio_window = audio_window
+        self.media_key = media_key
         self._now = monotonic
         self._sleep = sleep
         self._started_at = monotonic()
         self._cooldown_until = 0.0
+        self._wake_failures = 0
+        self._sessions_opened = 0
+        self._last_connection_id = 0  # the session the log lines talk about, once one opens
         self._cooldown_lock = threading.Lock()
         self._ids = itertools.count(1)
         self._active = 0
@@ -122,10 +150,14 @@ class ProxyServer(ThreadingHTTPServer):
             on_untrack=self.untrack,
             on_camera_timeout=lambda conn_id, err: _on_camera_timeout(self, conn_id, err),
             on_cloud_error=lambda conn_id, err: _on_cloud_error(self, conn_id, err),
+            on_no_video=lambda conn_id: _on_no_video(self, conn_id),
             max_duration=max_stream_duration,
         )
 
     def _make_session(self, conn_id: int) -> CloudSession:
+        with self._active_lock:
+            self._sessions_opened += 1
+            self._last_connection_id = conn_id
         return CloudSession(
             self.client,
             self.serial,
@@ -134,12 +166,38 @@ class ProxyServer(ThreadingHTTPServer):
             audio_window=self.audio_window,
             ffmpeg_stderr=self.ffmpeg_stderr,
             connection_id=conn_id,
-            on_event=lambda event, elapsed: _log_session_event(conn_id, event, elapsed),
+            on_event=self._on_session_event,
+            media_key=self.media_key,
         )
+
+    def _on_session_event(self, event: str, elapsed: float) -> None:
+        """Session milestones, logged as they happen; a delivered frame clears the failures.
+
+        The event callback carries no id of its own, so the session the hub most recently
+        created is the one talking: only one shared session runs at a time per camera.
+        """
+        _log_session_event(self._last_connection_id, event, elapsed)
+        if event == "first-video":
+            # The camera answered: the next failure starts from the shortest cooldown again.
+            with self._cooldown_lock:
+                if self._wake_failures:
+                    _LOGGER.info(
+                        "[VTM] the camera delivered again after %d failed wake-up(s); "
+                        "the cooldown is back to %.0fs",
+                        self._wake_failures,
+                        self.timeout_cooldown,
+                    )
+                self._wake_failures = 0
 
     def next_id(self) -> int:
         """A monotonically increasing connection id for correlating log lines."""
         return next(self._ids)
+
+    @property
+    def sessions_opened(self) -> int:
+        """How many shared cloud sessions this proxy has opened since it started."""
+        with self._active_lock:
+            return self._sessions_opened
 
     @property
     def active(self) -> int:
@@ -218,19 +276,35 @@ class ProxyServer(ThreadingHTTPServer):
                 return False
             self._sleep(min(PEER_POLL_INTERVAL, max(0.0, deadline - self._now())))
 
-    def start_cooldown(self) -> None:
-        """Begin the post-timeout cooldown, during which no VTM session may open.
+    @property
+    def wake_failures(self) -> int:
+        """Consecutive wake-ups that did not deliver, since the last frame that did."""
+        with self._cooldown_lock:
+            return self._wake_failures
 
-        A "camera timeout" means the camera went offline mid-stream and is back to
-        sleep. Serving the very next GET immediately would wake it again seconds after
-        it just fell asleep, which is the loop that flattens a battery camera. The
-        cooldown forces a pause between that failure and the next wake-up. No-op when
+    @property
+    def cooldown_remaining(self) -> float:
+        """Seconds left before the next wake-up is allowed; 0 when there is no cooldown."""
+        with self._cooldown_lock:
+            return max(0.0, self._cooldown_until - self._now())
+
+    def start_cooldown(self) -> None:
+        """Count one failed wake-up and withhold the next for a growing, capped delay.
+
+        A failed wake-up means the camera went offline mid-stream or never answered at
+        all, and the consumer's reconnect loop is about to ask again. Each consecutive
+        failure doubles the pause, capped at `MAX_WAKE_COOLDOWN`, so a camera that stays
+        undeliverable gets minutes of peace rather than a knock every `timeout_cooldown`.
+        The first frame that does arrive resets the count. No-op when
         `timeout_cooldown` is 0.
         """
         if self.timeout_cooldown <= 0:
             return
         with self._cooldown_lock:
-            self._cooldown_until = self._now() + self.timeout_cooldown
+            self._wake_failures += 1
+            self._cooldown_until = self._now() + _cooldown_duration(
+                self.timeout_cooldown, self._wake_failures
+            )
 
     def wait_for_cooldown(self, session: CloudSession) -> None:
         """Block until the cooldown has elapsed, or the consumer has gone away.
@@ -321,11 +395,28 @@ def _on_camera_timeout(server: ProxyServer, conn_id: int, err: DeviceException) 
     _LOGGER.warning("[VTM]  conn=%d %s", conn_id, err)
     if server.timeout_cooldown > 0:
         _LOGGER.info(
-            "[VTM]  conn=%d camera went offline mid-stream; next wake delayed %.0fs",
+            "[VTM]  conn=%d camera went offline mid-stream; next wake-up held back for %.0fs",
             conn_id,
-            server.timeout_cooldown,
+            _cooldown_duration(server.timeout_cooldown, server.wake_failures),
         )
     return "camera timeout"
+
+
+def _on_no_video(server: ProxyServer, conn_id: int) -> str:
+    """Log a camera that never woke, and hold the next wake-up back the same way.
+
+    A camera that stays silent for the whole no-video budget is the one the cooldown was
+    built for and the case it missed until now: the consumer reconnects the instant the
+    response closes, and without a pause that loop knocks on a sleeping camera every
+    budget period, forever. Same treatment as a mid-stream timeout, on the same counter.
+    """
+    server.start_cooldown()
+    _LOGGER.warning(
+        "[VTM]  conn=%d the camera sent no video within its budget; it is asleep or "
+        "unreachable, and the next wake-up is held back",
+        conn_id,
+    )
+    return "no video"
 
 
 def _on_cloud_error(server: ProxyServer, conn_id: int, err: PyEzvizError) -> str:
@@ -480,6 +571,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 "active_connections": server.active,
                 "open_sessions": server.session_count,
                 "uptime_seconds": round(server.uptime, 3),
+                "sessions_opened": server.sessions_opened,
+                "wake_failures": server.wake_failures,
+                "cooldown_remaining": round(server.cooldown_remaining, 1),
             }
         ).encode()
         self.send_response(200)
@@ -584,7 +678,24 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             "discarding it; for diagnosing a remux that produces no output"
         ),
     )
+    parser.add_argument(
+        "--media-key-file",
+        type=Path,
+        default=None,
+        help="JSON file of per-camera media keys, for serving a camera with Video Encryption on",
+    )
     return parser.parse_args(argv)
+
+
+def _load_media_key(path: Path, serial: str) -> str | None:
+    """The media key for `serial` from the keys file, or None when there is none."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data.get(serial) or None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -597,6 +708,15 @@ def main(argv: list[str] | None = None) -> int:
     if ("/" + path.lstrip("/")).rstrip("/") == "/status":
         _LOGGER.error("--path /status is reserved for the proxy's status endpoint.")
         return 1
+
+    media_key = _load_media_key(args.media_key_file, args.serial) if args.media_key_file else None
+    if args.media_key_file and media_key is None:
+        _LOGGER.warning(
+            "No media key for %s in %s: a camera with Video Encryption on will be "
+            "refused, naming the option that fixes it.",
+            args.serial,
+            args.media_key_file,
+        )
 
     try:
         client = _load_client(args.token_file, args.region)
@@ -616,6 +736,7 @@ def main(argv: list[str] | None = None) -> int:
             max_stream_duration=args.max_stream_duration,
             audio_window=args.audio_window,
             ffmpeg_stderr=args.log_ffmpeg_stderr,
+            media_key=media_key,
         )
     except OSError as err:
         _LOGGER.error("Could not bind proxy to %s:%d: %s", args.host, args.port, err)

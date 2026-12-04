@@ -1,0 +1,198 @@
+"""Tests for fetching and keeping the camera media keys.
+
+The properties that have to hold: the key is fetched once and stored owner-only, a
+refused request (the cloud may email the owner a code) latches a per-camera guard for a
+day, and the elevation code from that email is passed through when the user supplies
+it. Neither the keys nor the code are ever logged.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import stat
+from pathlib import Path
+
+import pytest
+from pyezvizapi.exceptions import EzvizAuthVerificationCode, PyEzvizError
+
+from ezviz_stream_bridge.media_key import CLOUD_KEY_ATTEMPT_INTERVAL, MediaKeyStore
+
+SERIAL = "BB1234567"
+
+
+class FakeClient:
+    def __init__(self, *, key: str | None = "the-media-key", fail_with: Exception | None = None):
+        self.key = key
+        self.fail_with = fail_with
+        self.calls: list[dict[str, object]] = []
+
+    def get_cam_key(self, serial: str, smscode: str | int | None = None) -> str:
+        self.calls.append({"serial": serial, "smscode": smscode})
+        if self.fail_with is not None:
+            raise self.fail_with
+        assert self.key is not None
+        return self.key
+
+
+def _store(tmp_path: Path) -> MediaKeyStore:
+    return MediaKeyStore(tmp_path / "keys.json", tmp_path / "attempts.json")
+
+
+def test_a_fetched_key_is_stored_owner_only_and_returned(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    client = FakeClient()
+
+    assert store.ensure(client, SERIAL) == "the-media-key"
+
+    assert store.get(SERIAL) == "the-media-key"
+    assert stat.S_IMODE((tmp_path / "keys.json").stat().st_mode) == 0o600
+    # A fingerprint, not the serial, in the guard file.
+    assert SERIAL not in (tmp_path / "attempts.json").read_text()
+
+
+def test_a_stored_key_means_no_cloud_request(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.ensure(FakeClient(), SERIAL)
+    client = FakeClient()
+
+    assert store.ensure(client, SERIAL) == "the-media-key"
+    assert client.calls == []
+
+
+def test_a_refused_request_latches_the_guard_for_a_day(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING)
+    store = _store(tmp_path)
+    now = 1_000_000.0
+    refused = FakeClient(fail_with=EzvizAuthVerificationCode("MFA code required"))
+    later = FakeClient()
+
+    assert store.ensure(refused, SERIAL, now=lambda: now) is None
+    # One day later minus a second: still guarded.
+    assert store.ensure(later, SERIAL, now=lambda: now + CLOUD_KEY_ATTEMPT_INTERVAL - 1) is None
+    assert later.calls == []
+    assert any("media_key_code" in record.getMessage() for record in caplog.records)
+
+
+def test_the_guard_is_latched_before_the_request_not_after(tmp_path: Path) -> None:
+    """A crash mid-request must not bypass the guard on the next start."""
+    store = _store(tmp_path)
+
+    class Crashing(FakeClient):
+        def get_cam_key(self, serial: str, smscode: str | int | None = None) -> str:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        store.ensure(Crashing(), SERIAL, now=lambda: 1_000_000.0)
+
+    client = FakeClient()
+    assert store.ensure(client, SERIAL, now=lambda: 1_000_000.0 + 10) is None
+    assert client.calls == []
+
+
+def test_an_elevation_code_is_passed_to_the_cloud(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    client = FakeClient()
+
+    store.ensure(client, SERIAL, code="123456", now=lambda: 0.0)
+
+    assert client.calls == [{"serial": SERIAL, "smscode": "123456"}]
+
+
+def test_a_transient_error_does_not_latch_the_guard(tmp_path: Path) -> None:
+    """A failure that sent no email opens the guard again: the retry is allowed."""
+    store = _store(tmp_path)
+    failing = FakeClient(fail_with=PyEzvizError("cloud had a bad moment"))
+    working = FakeClient()
+
+    assert store.ensure(failing, SERIAL, now=lambda: 1_000_000.0) is None
+    assert store.ensure(working, SERIAL, now=lambda: 1_000_000.0 + 1) == "the-media-key"
+
+
+def test_the_keys_file_is_valid_json(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.ensure(FakeClient(key="SECRETKEY"), SERIAL, now=lambda: 0.0)
+
+    data = json.loads((tmp_path / "keys.json").read_text())
+    assert data == {SERIAL: "SECRETKEY"}
+
+
+def test_the_guard_never_blocks_the_elevation_code(tmp_path: Path) -> None:
+    """The code from the email answers the refusal the guard exists for, and it expires
+    in minutes: a restart with it filled in asks the cloud regardless of the latch."""
+    store = _store(tmp_path)
+    refused = FakeClient(fail_with=EzvizAuthVerificationCode("MFA code required"))
+    answering = FakeClient()
+
+    assert store.ensure(refused, SERIAL, now=lambda: 1_000_000.0) is None
+    assert (
+        store.ensure(answering, SERIAL, code="654321", now=lambda: 1_000_000.0 + 60)
+        == "the-media-key"
+    )
+    assert answering.calls == [{"serial": SERIAL, "smscode": "654321"}]
+
+
+def test_an_unreachable_cloud_is_survived_and_retried(tmp_path: Path) -> None:
+    """The store's contract is to never raise: a dead connection is a None today, and
+    a working one tomorrow -- not a crash loop for every camera the add-on serves."""
+    store = _store(tmp_path)
+    dead = FakeClient(fail_with=ConnectionError("cloud dropped the connection"))
+    working = FakeClient()
+
+    assert store.ensure(dead, SERIAL, now=lambda: 1_000_000.0) is None
+    assert store.ensure(working, SERIAL, now=lambda: 1_000_000.0 + 1) == "the-media-key"
+
+
+def test_a_corrupt_guard_entry_does_not_crash_the_store(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    (tmp_path / "attempts.json").write_text(json.dumps({"deadbeef": "yesterday"}))
+
+    client = FakeClient()
+
+    assert store.ensure(client, SERIAL, now=lambda: 1_000_000.0) == "the-media-key"
+
+
+def test_the_keys_and_codes_are_never_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The keys are bearer credentials for the camera's video; the log never sees one,
+    nor the elevation code, whatever the cloud does."""
+    caplog.set_level(logging.INFO)
+    store = _store(tmp_path)
+    secret = "SECRETKEY"  # noqa: S105 - a test media key
+    code = "998877"  # noqa: S105 - a test elevation code
+
+    store.ensure(FakeClient(key=secret), SERIAL, now=lambda: 1_000_000.0)
+    store.ensure(FakeClient(key=secret), "CC7654321", code=code, now=lambda: 1_000_000.0)
+    store.ensure(
+        FakeClient(fail_with=EzvizAuthVerificationCode("MFA code required")),
+        "DD7654321",
+        now=lambda: 1_000_000.0,
+    )
+    store.ensure(FakeClient(fail_with=PyEzvizError("resultCode 2009")), "EE7654321")
+
+    for record in caplog.records:
+        assert secret not in record.getMessage()
+        assert code not in record.getMessage()
+
+
+def test_a_stale_code_cannot_erase_an_earlier_refusals_latch(tmp_path: Path) -> None:
+    """The latch an email paid for outlives a wrong answer to it.
+
+    The user fills the code, the code is wrong or expired, the cloud is having a bad
+    moment -- whatever happened, that attempt must not open the guard for the
+    codeless restarts that follow it, or a stale code in the options would cost the
+    owner another email the moment it is removed.
+    """
+    store = _store(tmp_path)
+    refused = FakeClient(fail_with=EzvizAuthVerificationCode("MFA code required"))
+    stale = FakeClient(fail_with=PyEzvizError("cloud had a bad moment"))
+    codeless = FakeClient()
+
+    assert store.ensure(refused, SERIAL, now=lambda: 1_000_000.0) is None
+    assert store.ensure(stale, SERIAL, code="000000", now=lambda: 1_000_000.0 + 60) is None
+    # The stale-code attempt is gone; the refusal's latch is not.
+    assert store.ensure(codeless, SERIAL, now=lambda: 1_000_000.0 + 120) is None
+    assert codeless.calls == []

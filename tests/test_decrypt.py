@@ -1,0 +1,426 @@
+"""Tests for decrypting a camera with Video Encryption on.
+
+The properties that have to hold: the transform is length-preserving, it decrypts only
+the leading 4096 bytes of each NAL body (whole 16-byte AES blocks), it is transparent on
+a clear stream, and it survives any chunking of the input -- a NAL split across feeds, a
+block split across feeds, a PES split across feeds. The reference for "what the camera
+sends" is the library's own decryptor, which was measured against real streams.
+"""
+
+from __future__ import annotations
+
+import pytest
+from Crypto.Cipher import AES
+
+from ezviz_stream_bridge import decrypt as decrypt_module
+from ezviz_stream_bridge.decrypt import (
+    NalBodyDecryptor,
+    PsVideoDecryptor,
+    decrypt_annexb,
+    decrypt_ps,
+    media_aes_key,
+)
+from ezviz_stream_bridge.mpeg_ps import (
+    ProgramStreamInspector,
+    _next_system_start,
+    _pes_payload_bounds,
+)
+
+KEY = "ABCDEF"  # noqa: S105 - a test media key
+KEY16 = media_aes_key(KEY)
+START = b"\x00\x00\x00\x01"
+PREFIX = 4096
+BLOCK = 16
+
+# Real parameter sets (libx265, 160x90) and filler slices of the sizes that matter: one
+# NAL shorter than the encrypted prefix, one far longer, and one that ends exactly on a
+# block boundary.
+VPS = bytes.fromhex("40010c01ffff01600000030090000003000003001e959809")
+SPS = bytes.fromhex(
+    "42010101600000030090000003000003001ea0142061f265959a4932bc05a020000003002000000300a1"
+)
+PPS = bytes.fromhex("4401c172b46240")
+SLICE_SHORT = b"\x26\x01\x80" + b"\x55" * 100
+SLICE_LONG = b"\x26\x01\x80" + b"\x55" * (PREFIX * 3 // 2)
+# Its body (`\x80` + filler) a multiple of the block size and inside the budget: a NAL
+# that ends with no clear sub-block tail, so a payload that ends on it is emitted whole.
+SLICE_ALIGNED = b"\x26\x01\x80" + b"\x66" * 4079
+
+PACK = bytes.fromhex("000001ba2100010001c33367")
+
+
+def _encrypt_body(body: bytes) -> bytes:
+    """What the camera does: whole AES blocks over the leading bytes of the NAL body."""
+    blocks = min(len(body), PREFIX) // BLOCK
+    if not blocks:
+        return body
+    cipher = AES.new(KEY16, AES.MODE_ECB)
+    return cipher.encrypt(body[: blocks * BLOCK]) + body[blocks * BLOCK :]
+
+
+def _nal(unit: bytes, header_size: int) -> bytes:
+    return START + unit[:header_size] + _encrypt_body(unit[header_size:])
+
+
+def _annexb(units: list[bytes], header_size: int) -> bytes:
+    return b"".join(_nal(unit, header_size) for unit in units)
+
+
+def _split(data: bytes, size: int) -> list[bytes]:
+    return [data[i : i + size] for i in range(0, len(data), size)]
+
+
+def test_a_whole_annexb_buffer_round_trips() -> None:
+    for header_size in (2, 1):
+        units = [VPS, SPS, PPS, SLICE_SHORT, SLICE_LONG, SLICE_ALIGNED]
+        original = b"".join(START + unit for unit in units)
+        encrypted = _annexb(units, header_size)
+
+        assert decrypt_annexb(encrypted, KEY, nalu_header_size=header_size) == original
+
+
+def test_annexb_survives_any_chunking_of_the_input() -> None:
+    units = [VPS, SLICE_LONG, SLICE_SHORT, SLICE_ALIGNED]
+    original = b"".join(START + unit for unit in units)
+    encrypted = _annexb(units, 2)
+    decryptor = NalBodyDecryptor(KEY, nalu_header_size=2)
+
+    out = b""
+    for size in (1, 7, 64, 4095, 4096, 8192):
+        out += decryptor.feed(encrypted[:size])
+        encrypted = encrypted[size:]
+    out += decryptor.feed(encrypted) + decryptor.flush()
+
+    assert out == original
+
+
+def test_the_decryptor_always_transforms_engagement_is_the_sessions_decision() -> None:
+    """There is no clear-stream detection here, on purpose.
+
+    The session engages the decryptor only on evidence of encryption (the encrypted
+    VTM channel, or parameter sets that read once decrypted). Given clear bytes it
+    would corrupt them -- which is why the engagement gates live in `session.py`.
+    """
+    clear = b"".join(START + unit for unit in (VPS, SLICE_SHORT))
+    decryptor = NalBodyDecryptor(KEY, nalu_header_size=2)
+
+    transformed = decryptor.feed(clear) + decryptor.flush()
+
+    assert len(transformed) == len(clear)
+    assert transformed != clear
+
+
+def test_a_wrong_key_changes_the_bytes_but_not_their_number() -> None:
+    encrypted = _annexb([SLICE_LONG], 2)
+    clear = START + SLICE_LONG
+    decrypted = decrypt_annexb(encrypted, "NOTTHEKEY", nalu_header_size=2)  # noqa: S106
+
+    assert len(decrypted) == len(encrypted)
+    assert decrypted != encrypted  # the prefix was transformed, wrongly, but only that
+    # And a wrong key is recognisable as one: the body it produced is not the clear
+    # stream the right key would have. Both this and the assert above holding at once
+    # is what says the fixture carries real ciphertext.
+    assert decrypted != clear
+
+
+def _pes(payload: bytes, *, unbounded: bool = False) -> bytes:
+    length = len(payload) + 3
+    encoded_length = b"\x00\x00" if unbounded else length.to_bytes(2, "big")
+    return b"\x00\x00\x01\xe0" + encoded_length + b"\x80\x00\x00" + payload
+
+
+def _elementary(ps: bytes) -> bytes:
+    """The video elementary stream inside a program stream: what a decoder concatenates.
+
+    The decryptor rewrites packets whose payload ends inside an AES block -- the bytes
+    move to the next video PES and a bounded packet's length field is adjusted -- so
+    the honest comparison is the reconstructed elementary stream, not the raw bytes.
+    """
+    out = b""
+    rest = ps
+    while True:
+        start = rest.find(b"\x00\x00\x01\xe0")
+        if start < 0 or len(rest) < start + 6:
+            break
+        length = int.from_bytes(rest[start + 4 : start + 6], "big")
+        if length:
+            packet_end = start + 6 + length
+        else:
+            boundary = _next_system_start(rest, start + 6)
+            if boundary < 0:
+                break
+            packet_end = boundary
+        bounds = _pes_payload_bounds(rest[start:packet_end])
+        if bounds is not None:
+            lo, hi = bounds
+            out += rest[start + lo : min(start + hi, packet_end)]
+        rest = rest[packet_end:]
+    return out
+
+
+def _encrypted_ps(units: list[bytes]) -> bytes:
+    return PACK + _pes(_annexb(units, 2))
+
+
+def test_a_program_stream_round_trips_whole_and_chunked() -> None:
+    units = [VPS, SPS, PPS, SLICE_SHORT, SLICE_LONG]
+    original = PACK + _pes(b"".join(START + unit for unit in units))
+    encrypted = _encrypted_ps(units)
+
+    assert decrypt_ps(encrypted, KEY) == original
+
+    decryptor = PsVideoDecryptor(KEY)
+    out = b""
+    for chunk in _split(encrypted, 13):  # a prime size: every boundary gets crossed
+        out += decryptor.feed(chunk)
+    out += decryptor.flush()
+    assert out == original
+
+
+def test_a_nal_spanning_two_pes_packets_is_decrypted_as_one() -> None:
+    annexb = START + SLICE_LONG
+    cut = len(START) + 800  # well inside the encrypted prefix
+    encrypted = PACK + _pes(_annexb([SLICE_LONG], 2)[:cut]) + PACK + _pes(
+        _annexb([SLICE_LONG], 2)[cut:]
+    )
+
+    decrypted = decrypt_ps(encrypted, KEY)
+
+    assert _elementary(decrypted) == annexb
+
+
+def test_audio_pes_packets_are_left_alone() -> None:
+    # A well-formed MPEG-2 audio PES: the length field counts every byte after it.
+    audio = b"\x00\x00\x01\xc0\x00\x06\x80\x00\x00" + b"\x11" * 3
+    units = [VPS, SLICE_ALIGNED]
+    encrypted = PACK + _pes(_annexb(units, 2)) + audio
+
+    decrypted = decrypt_ps(encrypted, KEY)
+
+    assert _elementary(decrypted) == b"".join(START + unit for unit in units)
+    assert audio in decrypted
+
+
+def test_the_decrypted_stream_is_a_well_formed_program_stream() -> None:
+    """What leaves the decryptor has to be parseable as PS, with its video intact.
+
+    The reference reader is the bridge's own inspector: it walks packs and PES the
+    same way the decryptor does, and it keeps only parameter sets that read -- so a
+    stream whose sets survive the round trip decrypted is a stream a decoder can use.
+    """
+    units = [VPS, SPS, PPS, SLICE_SHORT, SLICE_LONG, SLICE_ALIGNED]
+    annexb = b"".join(START + unit for unit in units)
+    encrypted = PACK + _pes(_annexb(units, 2), unbounded=True) + PACK
+
+    decrypted = decrypt_ps(encrypted, KEY)
+
+    assert _elementary(decrypted) == annexb
+    inspector = ProgramStreamInspector()
+    sets = inspector.feed(decrypted)
+    assert sets is not None
+    assert sets.complete
+    assert (inspector.rejected, inspector.rejection) == (0, None)
+
+
+def test_pes_lengths_track_the_bytes_that_move_between_packets() -> None:
+    """A block straddling two PES packets shrinks the first and grows the second.
+
+    The camera declared a length for each packet; the decryptor moves bytes between
+    them, so both length fields have to move with the bytes -- a second packet whose
+    length still says what the camera said under-reports the payload that came back,
+    and a walker reading by length stops the elementary stream mid-block.
+    """
+    units = [VPS, SLICE_LONG]
+    clear = b"".join(START + unit for unit in units)
+    cut = len(START) + 800  # inside the encrypted prefix, not on a block boundary
+    encrypted_annexb = _annexb(units, 2)
+    encrypted = PACK + _pes(encrypted_annexb[:cut]) + PACK + _pes(encrypted_annexb[cut:])
+
+    # The first packet keeps everything up to the last whole block it holds; the second
+    # opens with the bytes that came back, so its payload is longer than the camera said.
+    # 770 of the slice's body arrived in the first packet: 48 whole blocks stay, 2 move.
+    split = len(START) + len(VPS) + len(START) + 2 + 768
+    expected = PACK + _pes(clear[:split]) + PACK + _pes(clear[split:])
+
+    assert decrypt_ps(encrypted, KEY) == expected
+
+
+def test_decrypt_ps_mends_the_last_pes_when_the_buffer_ends_mid_nal() -> None:
+    """A buffer that ends inside a block must not split the NAL by its own packet.
+
+    The prefix the session classifies from ends wherever the prefix ended -- a partial
+    block the NAL state holds is clear video that belongs inside the packet it came
+    from, not after it: a set split across its packet's boundary is a set no reader
+    can name, and the trial would turn a working key into a refusal.
+    """
+    units = [VPS, SPS, PPS, SLICE_SHORT]  # the slice body ends 5 bytes into a block
+    original = PACK + _pes(b"".join(START + unit for unit in units))
+    encrypted = _encrypted_ps(units)
+
+    assert decrypt_ps(encrypted, KEY) == original
+
+
+def test_a_start_code_split_across_pes_payloads_is_reassembled() -> None:
+    """The bytes a start code opens with are zeros, and a PES may cut inside them.
+
+    A payload boundary that lands inside a start code must not cost the NAL its
+    delimiter: the zeros ride to the next video payload like a partial block does,
+    and the NAL they introduce is decrypted, not passed through as clear.
+    """
+    units = [SLICE_LONG, SLICE_SHORT]
+    clear = b"".join(START + unit for unit in units)
+    cut = len(START) + len(SLICE_LONG) + 2  # inside the next NAL's start code
+    encrypted_annexb = _annexb(units, 2)
+    encrypted = PACK + _pes(encrypted_annexb[:cut]) + PACK + _pes(encrypted_annexb[cut:])
+
+    # The two zeros the first payload ends on open the second one, so they move with
+    # it: the first packet carries two bytes fewer, the second two more.
+    expected = PACK + _pes(clear[: cut - 2]) + PACK + _pes(clear[cut - 2 :])
+
+    assert decrypt_ps(encrypted, KEY) == expected
+
+
+def test_three_byte_start_codes_delimit_nals_the_same_way() -> None:
+    """Annex-B allows both delimiter lengths; the reader the bridge already has reads
+    the three-byte one, and a decryptor that only knew the four-byte code would leave
+    such a stream encrypted without a word."""
+    for units in ([VPS, SPS, PPS], [SLICE_SHORT, SLICE_LONG], [SLICE_LONG, SLICE_ALIGNED]):
+        clear = b"".join(b"\x00\x00\x01" + unit for unit in units)
+        encrypted = b"".join(
+            b"\x00\x00\x01" + unit[:2] + _encrypt_body(unit[2:]) for unit in units
+        )
+        for chunk in (0, 1):  # whole, and one byte at a time
+            decryptor = NalBodyDecryptor(KEY, nalu_header_size=2)
+            out = b""
+            for part in _split(encrypted, 1 if chunk else len(encrypted)):
+                out += decryptor.feed(part)
+            assert out + decryptor.flush() == clear
+
+
+def test_mixed_start_code_lengths_stay_distinct() -> None:
+    """A four-byte code's leading zero is the delimiter's, never the NAL body's.
+
+    Counting it as body would put it inside an AES block on the aligned side of a
+    boundary, and the block would come out of the cipher as garbage.
+    """
+    units = [SLICE_SHORT, SLICE_LONG]
+    clear = START + units[0] + b"\x00\x00\x01" + units[1]
+    encrypted = (
+        START
+        + units[0][:2]
+        + _encrypt_body(units[0][2:])
+        + b"\x00\x00\x01"
+        + units[1][:2]
+        + _encrypt_body(units[1][2:])
+    )
+
+    assert decrypt_annexb(encrypted, KEY, nalu_header_size=2) == clear
+
+
+def test_a_packet_that_never_completes_cannot_grow_the_buffer_without_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The malformed-stream case the cap exists for: an unterminated video PES.
+
+    A video PES with no length ends at the next system start code, which this stream
+    never sends; the bytes it keeps holding are passed through as they arrived once
+    they outgrow the cap, so a hostile input cannot turn decryption into unbounded
+    buffering.
+    """
+    monkeypatch.setattr(decrypt_module, "_MAX_PENDING", 1000)
+    decryptor = PsVideoDecryptor(KEY)
+    unbounded_pes = b"\x00\x00\x01\xe0\x00\x00" + b"\x80\x00\x00" + _annexb(
+        [SLICE_LONG, SLICE_LONG], 2
+    )
+
+    out = b""
+    for chunk in _split(unbounded_pes, 512):
+        out += decryptor.feed(chunk)
+        assert len(decryptor._pending) <= 1000, "the cap must bound what is held"
+    out += decryptor.flush()
+
+    assert len(out) == len(unbounded_pes), "pass-through must not drop bytes"
+
+
+def test_a_block_aligned_body_ending_in_zero_is_decrypted_to_the_end() -> None:
+    """The hard case on the wire: the body's own last ciphertext byte is a zero.
+
+    A zero before the start code is either the four-byte delimiter's own or the body's
+    -- indistinguishable bytes, and the block grid is the tie-breaker: a body aligned
+    to the grid whose final byte reads zero is still the camera's ciphertext, and the
+    walk must not hand one byte of it to the delimiter and leave the block it closes
+    undecrypted.
+    """
+    cipher = AES.new(KEY16, AES.MODE_ECB)
+    body = None
+    for tail in range(256):
+        candidate = b"\x80" + b"\x41" * 30 + bytes((tail,))
+        if cipher.encrypt(candidate)[-1] == 0:
+            body = candidate
+            break
+    assert body is not None, "the fixture needs a body whose ciphertext ends in zero"
+    unit = b"\x26\x01" + body
+    encrypted_annexb = START + b"\x26\x01" + cipher.encrypt(body) + START + PPS
+    clear = START + unit + START + PPS
+
+    assert decrypt_annexb(encrypted_annexb, KEY, nalu_header_size=2) == clear
+    decryptor = NalBodyDecryptor(KEY, nalu_header_size=2)
+    out = b""
+    for chunk in _split(encrypted_annexb, 7):
+        out += decryptor.feed(chunk)
+    assert out + decryptor.flush() == clear
+
+
+def test_a_media_key_longer_than_the_block_is_used_up_to_the_block() -> None:
+    """The camera's key is AES-128 material whatever its printed length: zero-padded
+    when short, truncated when long -- the verification code's own rule."""
+    assert media_aes_key("AB") == b"AB".ljust(16, b"\0")
+    assert media_aes_key("A" * 24) == (b"A" * 24)[:16]
+    assert len(media_aes_key("x")) == 16
+
+
+@pytest.mark.parametrize("body_len", [13, 14, 15, 29, 30, 31])
+@pytest.mark.parametrize("zeros_seen", [1, 2, 3])
+def test_a_feed_boundary_inside_the_start_codes_zeros_never_reaches_the_cipher(
+    body_len: int, zeros_seen: int
+) -> None:
+    """The camera encrypted whole blocks; a body this short ends in clear bytes.
+
+    A chunk that stops inside the next start code's zeros leaves them looking like
+    body -- and the clear tail they follow is the exact length that would complete a
+    block. The zeros stay out of the cipher's reach however many of them there are,
+    and the clear tail is never decrypted.
+    """
+    body = bytes((0x80,)) + b"\x55" * (body_len - 1)
+    unit_encrypted = b"\x26\x01" + _encrypt_body(body)
+    clear = START + b"\x26\x01" + body + START + PPS
+    code = b"\x00\x00\x00\x01"
+    encrypted_annexb = START + unit_encrypted + code + PPS
+    cut = len(START) + len(unit_encrypted) + zeros_seen
+
+    decryptor = NalBodyDecryptor(KEY, nalu_header_size=2)
+    out = decryptor.feed(encrypted_annexb[:cut])
+    out += decryptor.feed(encrypted_annexb[cut:])
+    out += decryptor.flush()
+
+    assert out == clear
+
+
+@pytest.mark.parametrize("tail_len", [14, 15])
+def test_the_stream_ending_inside_a_start_code_leaves_the_clear_tail_clear(
+    tail_len: int,
+) -> None:
+    """A held run of clear bytes plus delimiter zeros is not a block to decrypt.
+
+    The flush may decrypt a whole block the stream stopped before the walk could
+    reach -- but only one the camera could have encrypted. A NAL that ends in clear
+    bytes and a start code the stream never finished is not that, and decrypting it
+    would turn a readable tail into garbage.
+    """
+    unit = b"\x26\x01" + bytes((0x80,)) + b"\x55" * (tail_len - 1)
+    stream = START + unit + b"\x00\x00"  # the code's first zeros, then the stream ends
+
+    decryptor = NalBodyDecryptor(KEY, nalu_header_size=2)
+    out = decryptor.feed(stream) + decryptor.flush()
+
+    assert out == stream

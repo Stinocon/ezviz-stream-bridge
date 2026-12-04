@@ -211,3 +211,54 @@ def test_a_wait_is_read_when_set(option: str, value: object) -> None:
 def test_a_bad_wait_names_its_option(option: str, value: object) -> None:
     with pytest.raises(ConfigError, match=option):
         BridgeConfig.from_options(_options(**{option: value}))
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, None),
+        ("", None),
+        ("  ", None),
+        (True, True),
+        (False, False),
+        ("true", True),
+        ("false", False),
+        ("yes", True),
+        ("off", False),
+        (1, True),
+        (0, False),
+    ],
+)
+def test_decrypt_encrypted_video_reads_an_optional_boolean(
+    raw: object, expected: bool | None
+) -> None:
+    """The option is tri-state: unset means the proxy's own default, which is off.
+
+    A missing option must not become on, and a hand-written options.json must not
+    either -- None and the empty string are the two spellings of "not set".
+    """
+    options = _options()
+    options["decrypt_encrypted_video"] = raw
+    config = BridgeConfig.from_options(options)
+
+    assert config.decrypt_encrypted_video is expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, ""),
+        ("", ""),
+        ("  ", ""),
+        ("123456", "123456"),
+        (" 123456 ", "123456"),
+        (123456, "123456"),
+    ],
+)
+def test_media_key_code_reads_a_trimmed_string(raw: object, expected: str) -> None:
+    """The elevation code arrives as whatever YAML made of it; a number is still a code."""
+    options = _options()
+    options["media_key_code"] = raw
+    config = BridgeConfig.from_options(options)
+
+    assert config.media_key_code == expected

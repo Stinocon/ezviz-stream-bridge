@@ -48,6 +48,7 @@ def _hub(
             on_untrack=lambda _session: None,
             on_camera_timeout=lambda _conn_id, _err: "camera timeout",
             on_cloud_error=lambda _conn_id, _err: "error",
+            on_no_video=lambda _conn_id: "no video",
             max_duration=max_duration,
         ),
         sessions,
@@ -185,3 +186,42 @@ def test_a_temporary_gap_in_output_is_not_treated_as_end_of_stream() -> None:
     assert subscription.reason is None
     subscription._finish("finished")
     assert subscription.read(timeout=0) is None
+
+
+def test_a_session_that_never_saw_video_hands_the_cooldown_its_reason() -> None:
+    """A camera that stayed silent for its whole budget is the cooldown's business.
+
+    The session ends itself with `no video`; the hub owes that outcome the same
+    callback a mid-stream camera timeout gets, or the consumer's reconnect loop
+    would knock on the sleeping camera again with no pause in between.
+    """
+    calls: list[int] = []
+
+    def make_session(_connection_id: int) -> _FakeSession:
+        session = _FakeSession()
+
+        def run(_output: object) -> None:
+            session.abort("no video")
+            session.finished.set()
+
+        session.run = run  # type: ignore[method-assign]
+        return session
+
+    hub = StreamHub(
+        make_session=make_session,  # type: ignore[arg-type]
+        before_start=lambda _session: None,
+        on_track=lambda _session: None,
+        on_untrack=lambda _session: None,
+        on_camera_timeout=lambda _conn_id, _err: "camera timeout",
+        on_cloud_error=lambda _conn_id, _err: "error",
+        on_no_video=lambda conn_id: calls.append(conn_id) or "no video",
+        max_duration=0,
+    )
+    subscription = hub.subscribe(1)
+    try:
+        deadline = time.monotonic() + 2
+        while not calls and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert calls == [1], "the no-video session never reached the cooldown callback"
+    finally:
+        hub.unsubscribe(subscription)

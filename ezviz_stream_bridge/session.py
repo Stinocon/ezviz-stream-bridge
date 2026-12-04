@@ -38,6 +38,8 @@ from pyezvizapi.exceptions import PyEzvizError
 from pyezvizapi.stream import VtmChannel, rtp_payload
 
 from . import parameter_cache
+from .decrypt import NalBodyDecryptor, PsVideoDecryptor, decrypt_ps
+from .hevc import unit_problem
 from .mpeg_ps import ParameterSets as PsParameterSets
 from .mpeg_ps import ProgramStreamInspector
 from .mpeg_ps import make_prelude as make_ps_prelude
@@ -57,7 +59,17 @@ from .payload import (
 )
 from .pipes import _AudioPipe, _Sinks, _VideoPipe
 from .remux import remux_argv
-from .rtp import AacHbrDepacketizer, RtpDepacketizer, describe_config, parameter_sets
+from .rtp import (
+    _START_CODE,
+    H264,
+    HEVC,
+    AacHbrDepacketizer,
+    RtpDepacketizer,
+    _annex_b_head,
+    _detect_parameter_set,
+    describe_config,
+    parameter_sets,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -210,6 +222,7 @@ class CloudSession:
         audio_window: float = DEFAULT_AUDIO_WINDOW,
         ffmpeg_stderr: bool = False,
         connection_id: int | None = None,
+        media_key: str | None = None,
         on_event: Callable[[str, float], None] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -220,11 +233,14 @@ class CloudSession:
         self._audio_window = audio_window
         self._ffmpeg_stderr = ffmpeg_stderr
         self._connection_id = connection_id
+        self._media_key = media_key
         self._on_event = on_event
         self._now = monotonic
         self._started = monotonic()
 
         self.metrics = SessionMetrics()
+        # The no-video verdict and the first-video recording race here; see _on_deadline.
+        self._first_video_lock = threading.Lock()
 
         self._lock = threading.Lock()
         self._cancel = threading.Event()
@@ -233,6 +249,22 @@ class CloudSession:
         self._ffmpeg: subprocess.Popen[bytes] | None = None
         self._audio_pipe: _AudioPipe | None = None
         self._video_pipe: _VideoPipe | None = None
+        # Engaged when a session decides its payload is encrypted and a media key is
+        # available: one decryptor per transport, applied ahead of everything else so
+        # the parameter-set inspector and FFmpeg both see clear bytes.
+        self._ps_decryptor: PsVideoDecryptor | None = None
+        self._rtp_decryptor: NalBodyDecryptor | None = None
+        self._ps_header_size: int | None = None
+        self._saw_encrypted = False
+        # The parameter-set inspector reads through its own decryptor, same walk, own
+        # position; made when decryption engages, whenever that is.
+        self._inspect_decryptor: PsVideoDecryptor | None = None
+        # Set when the prefix trial already tried the key and the sets still did not
+        # read: the key is not this camera's, and engaging mid-session with it would
+        # only corrupt a stream that was being served as it arrived.
+        self._ps_key_refused = False
+        # Same refusal, RTP side: the sets named their codec and the key did not open them.
+        self._rtp_key_refused = False
         # Audio bytes that never reached FFmpeg, kept here because the pipe is released before the
         # session reports and its own counter would go with it.
         self._audio_lost = 0
@@ -669,7 +701,7 @@ class CloudSession:
             audio_channels=channels,
         )
 
-    def _decide(self, packets: tuple[bytes, ...]) -> _PayloadPlan:
+    def _decide(self, packets: tuple[bytes, ...]) -> _PayloadPlan:  # noqa: PLR0911 - one way out per payload shape
         """Name the transport, and with it the demuxer FFmpeg will be started with.
 
         MPEG-PS keeps the demuxer it has always had. RTP is depacketized here, so FFmpeg is
@@ -704,8 +736,36 @@ class CloudSession:
                 payload_type = _payload_type_of(body)
                 break
         if codec is not None:
-            self._remember_parameter_sets(packets, codec, payload_type)
-            return _PayloadPlan(transport, codec, codec, payload_type, packets)
+            if self._media_key is not None and self._rtp_sets_do_not_read(packets, codec):
+                # The NAL headers stayed clear and named the codec, but the sets themselves
+                # are body-encrypted: hand the prefix to the key before caching anything.
+                found = self._decrypt_rtp_prefix(packets)
+                if found is not None:
+                    found_codec, found_type = found
+                    return _PayloadPlan(
+                        transport, found_codec, found_codec, found_type, packets
+                    )
+                self._rtp_key_refused = True
+                _LOGGER.warning(
+                    "[FFmpeg] %sthis %s stream's parameter sets do not read even after "
+                    "trying the stored media key: the key is wrong, or the stream is "
+                    "encrypted some other way",
+                    self._label(),
+                    codec,
+                )
+            else:
+                self._remember_parameter_sets(packets, codec, payload_type)
+                return _PayloadPlan(transport, codec, codec, payload_type, packets)
+        elif self._media_key is not None:
+            # An encrypted H.264 SPS cannot name its codec -- its profile byte is body,
+            # and encrypted -- so the clear detection above found nothing. The key
+            # decides: the candidate whose sets read once decrypted is the codec.
+            found = self._decrypt_rtp_prefix(packets)
+            if found is not None:
+                found_codec, found_type = found
+                return _PayloadPlan(
+                    transport, found_codec, found_codec, found_type, packets
+                )
         cached = self._cached_parameter_sets()
         if cached is None:
             _LOGGER.warning(
@@ -718,6 +778,26 @@ class CloudSession:
             )
             return _PayloadPlan(transport, _MPEG_PS_DEMUXER, None, None, packets)
         cached_codec, cached_payload_type, prelude = cached
+        if (
+            self._saw_encrypted
+            and self._media_key is not None
+            and self._rtp_decryptor is None
+            and not self._rtp_key_refused
+        ):
+            # An encrypted RTP stream joined mid-GOP: the cache holds the sets an
+            # earlier session of this camera decrypted, and this one's slices are
+            # encrypted the same way -- without a decryptor of its own, the prelude
+            # would be the only clear thing it ever serves.
+            self._rtp_decryptor = NalBodyDecryptor(
+                self._media_key,
+                nalu_header_size=2 if cached_codec == HEVC else 1,
+            )
+            _LOGGER.info(
+                "[FFmpeg] %sthis encrypted RTP stream joined one already in flight: "
+                "decrypting its slices with the camera's media key, on the sets an "
+                "earlier session cached",
+                self._label(),
+            )
         _LOGGER.info(
             "[FFmpeg] %snone of the first %d video packets carries a parameter set: this "
             "stream joined one already in flight, so the video opens on the sets an "
@@ -740,11 +820,28 @@ class CloudSession:
             self._remember_ps_parameter_sets(current)
             return _PayloadPlan("MPEG_PS", _MPEG_PS_DEMUXER, None, None, packets)
         if inspector.rejected:
-            # The camera sent parameter sets, and none of them read. Cached sets from an
-            # earlier session would not help: the camera's own come after them in the stream,
-            # under the same ids, and the slices they describe are as unreadable as they are.
+            # The camera sent parameter sets, and none of them read. With a media key the
+            # first question is whether they read once decrypted: that is what a camera
+            # with Video Encryption on sends, and the cached sets of an earlier session
+            # would not help -- the camera's own come after them, under the same ids.
+            if self._media_key is not None and self._try_decrypt_ps_prefix(packets):
+                return _PayloadPlan("MPEG_PS", _MPEG_PS_DEMUXER, None, None, packets)
+            if self._media_key is not None:
+                # The key had its trial and the sets still do not read: it is not this
+                # camera's, and the mid-stream observer must not engage it either.
+                self._ps_key_refused = True
             self._warn_unreadable_parameter_sets(inspector)
             return _PayloadPlan("MPEG_PS", _MPEG_PS_DEMUXER, None, None, packets)
+        if self._saw_encrypted and self._media_key is not None:
+            # Encrypted stream channel, no sets in the prefix to prove the key with: a
+            # join against a stream already in flight. Engage on the channel's own
+            # evidence; the first keyframe says whether the key was the right one.
+            self._engage_ps_decryption(2)
+            _LOGGER.info(
+                "[FFmpeg] %sencrypted MPEG-PS joined mid-GOP with no parameter sets to "
+                "prove the key with: decrypting on the channel's evidence",
+                self._label(),
+            )
         cached_ps = self._cached_ps_parameter_sets()
         if cached_ps is not None:
             prelude = make_ps_prelude(cached_ps)
@@ -797,6 +894,190 @@ class CloudSession:
     def _cached_ps_parameter_sets(self) -> PsParameterSets | None:
         return parameter_cache.cached_ps(self._serial)
 
+    # -- encrypted streams ---------------------------------------------------------
+
+    _HEVC_SET_KINDS = {32: "vps", 33: "sps", 34: "pps"}
+    _HEVC_NAL_HEADER_BYTES = 2
+
+    def _hevc_set_kind(self, unit: bytes) -> str | None:
+        """The kind of HEVC parameter set a NAL unit claims to be, from its clear header."""
+        if (
+            len(unit) < self._HEVC_NAL_HEADER_BYTES
+            or unit[0] & 0x80
+            or unit[0] & 0x01
+            or unit[1] & 0x07 == 0
+        ):
+            return None
+        return self._HEVC_SET_KINDS.get((unit[0] >> 1) & 0x3F)
+
+    def _rtp_sets_do_not_read(self, packets: tuple[bytes, ...], codec: str) -> bool:
+        """True when the parameter sets this prefix carries cannot be read as such.
+
+        An HEVC set names itself in its clear two-byte header, so the plain detection
+        finds a codec even on an encrypted stream; whether the set is usable is a
+        question about its body, which is where the encryption lives. H.264 has no
+        reader here and its detection already failed on encrypted bytes, so the answer
+        for it is "they read" -- the caller only asks when detection succeeded.
+        """
+        if codec != HEVC:
+            return False
+        annex = self._depacketize_prefix(packets, codec, payload_type=None)
+        rest = annex
+        while (unit := _annex_b_head(rest)) is not None:
+            kind = self._hevc_set_kind(unit)
+            if kind is not None and unit_problem(kind, unit) is not None:
+                return True
+            start = rest.find(_START_CODE)
+            rest = rest[start + len(unit) + len(_START_CODE) :]
+        return False
+
+    def _depacketize_prefix(
+        self, packets: tuple[bytes, ...], codec: str, *, payload_type: int | None
+    ) -> bytes:
+        """The prefix as one Annex-B buffer, per the depacketizer's own reading."""
+        depacketizer = RtpDepacketizer(codec, payload_type=payload_type)
+        annex = bytearray()
+        for body in packets:
+            annex += depacketizer.feed(body)
+        depacketizer.flush()
+        return bytes(annex)
+
+    def _decrypt_rtp_prefix(  # noqa: PLR0912 - one branch per way a candidate can fail
+        self, packets: tuple[bytes, ...]
+    ) -> tuple[str, int] | None:
+        """Name an encrypted RTP payload by trying the media key, and engage decryption.
+
+        Each candidate is a codec with its NAL header size: the prefix is depacketized,
+        decrypted with that header size, and read again. The candidate whose parameter
+        sets read is the codec -- an H.264 set reading is itself the proof, because the
+        byte that names its profile was encrypted; an HEVC set is checked field by
+        field, because its clear header would accept anything. On success the session
+        decrypts its elementary stream from here on, and the sets are cached already
+        decrypted, so a later join is handed clear ones.
+        """
+        for candidate, header_size in ((HEVC, 2), (H264, 1)):
+            annex = self._depacketize_prefix(packets, candidate, payload_type=None)
+            if not annex:
+                continue
+            decryptor = NalBodyDecryptor(self._media_key, nalu_header_size=header_size)
+            decrypted = decryptor.feed(annex) + decryptor.flush()
+            units = []
+            rest = decrypted
+            while (unit := _annex_b_head(rest)) is not None:
+                if _detect_parameter_set(unit) == candidate:
+                    if candidate == HEVC:
+                        kind = self._hevc_set_kind(unit)
+                        if kind is None or unit_problem(kind, unit) is not None:
+                            continue
+                    units.append(unit)
+                start = rest.find(_START_CODE)
+                rest = rest[start + len(unit) + len(_START_CODE) :]
+            if not units:
+                continue
+            # The payload type has to be the one that carried the sets -- a plurality
+            # over the whole prefix would let an audio or metadata packet win it, and a
+            # depacketizer built on their type skips every video packet it is handed.
+            accepted = set(units)
+            types = []
+            contributed = []
+            for body in packets:
+                alone = RtpDepacketizer(candidate, payload_type=None)
+                annex = alone.feed(body)
+                alone.flush()
+                kind = _payload_type_of(body)
+                if annex and kind is not None:
+                    # A body the depacketizer read under this codec: the fallback's
+                    # evidence, for the set no single body held whole.
+                    contributed.append(kind)
+                    alone_decryptor = NalBodyDecryptor(
+                        self._media_key, nalu_header_size=header_size
+                    )
+                    annex = alone_decryptor.feed(annex) + alone_decryptor.flush()
+                rest = annex
+                while (unit := _annex_b_head(rest)) is not None:
+                    if unit in accepted:
+                        if kind is not None:
+                            types.append(kind)
+                        break
+                    start = rest.find(_START_CODE)
+                    if start < 0:
+                        break
+                    rest = rest[start + len(unit) + len(_START_CODE) :]
+            if not types:
+                # A set fragmented across bodies names no single one of them; the
+                # bodies that carried its fragments do, and that is a better answer
+                # than none -- a depacketizer with no type filters in whatever else
+                # the stream happens to carry.
+                types = contributed
+            payload_type = max(set(types), key=types.count) if types else None
+            self._rtp_decryptor = NalBodyDecryptor(
+                self._media_key, nalu_header_size=header_size
+            )
+            prelude = b"".join(_START_CODE + unit for unit in units)
+            parameter_cache.remember(self._serial, candidate, payload_type, prelude)
+            _LOGGER.info(
+                "[FFmpeg] %sthis RTP stream is encrypted; its parameter sets read once "
+                "decrypted with the camera's media key, so the video is served decrypted",
+                self._label(),
+            )
+            return candidate, payload_type
+        return None
+
+    def _engage_ps_decryption(self, nalu_header_size: int) -> None:
+        """Turn on the session's program-stream decryption with the given header size.
+
+        The parameter-set inspector gets its own decryptor here -- the same
+        deterministic walk over the same bytes, keeping a position of its own -- or a
+        session that engaged mid-stream would keep showing it ciphertext and never
+        cache the sets that do read once decrypted.
+        """
+        self._ps_decryptor = PsVideoDecryptor(
+            self._media_key, nalu_header_size=nalu_header_size
+        )
+        self._ps_header_size = nalu_header_size
+        if self._inspect_decryptor is None:
+            self._inspect_decryptor = PsVideoDecryptor(
+                self._media_key, nalu_header_size=nalu_header_size
+            )
+
+    def _try_decrypt_ps_prefix(self, packets: tuple[bytes, ...]) -> bool:
+        """Decrypt a prefix whose parameter sets did not read, and see whether they do.
+
+        The header size is part of the trial -- HEVC first, because every PS camera of
+        this family so far is HEVC, H.264 second. Engaging means every body is decrypted
+        ahead of the parameter-set inspector and of FFmpeg alike, and the sets the
+        stream opened with are cached already decrypted.
+        """
+        data = b"".join(packets)
+        for header_size in (2, 1):
+            decrypted = decrypt_ps(data, self._media_key, nalu_header_size=header_size)
+            inspector = ProgramStreamInspector()
+            current = inspector.feed(decrypted)
+            if current is not None:
+                self._engage_ps_decryption(header_size)
+                self._remember_ps_parameter_sets(current)
+                _LOGGER.info(
+                    "[FFmpeg] %sthis MPEG-PS stream is encrypted; its parameter sets "
+                    "read once decrypted with the camera's media key, so the video is "
+                    "served decrypted",
+                    self._label(),
+                )
+                return True
+        return False
+
+    def _feed_video_decryptor(self, chunk: bytes) -> bytes:
+        """The video-path transform: clear bytes out, whatever the camera sent in.
+
+        Read at call time rather than wired at start, so a decryptor engaged mid-session
+        -- the mid-GOP join whose first keyframe is still ahead -- picks up from the next
+        NAL boundary without the pump knowing it happened.
+        """
+        if self._ps_decryptor is not None:
+            return self._ps_decryptor.feed(chunk)
+        if self._rtp_decryptor is not None:
+            return self._rtp_decryptor.feed(chunk)
+        return chunk
+
     def _observe_ps_parameter_sets(
         self, inspector: ProgramStreamInspector | None, bodies: Iterable[bytes]
     ) -> None:
@@ -807,6 +1088,28 @@ class CloudSession:
             if sets is not None:
                 self._remember_ps_parameter_sets(sets)
         if inspector.rejected and not inspector.complete:
+            if (
+                self._saw_encrypted
+                and self._media_key is not None
+                and self._ps_decryptor is None
+                and not self._ps_key_refused
+            ):
+                # Sets arrived unreadable on the encrypted channel with the stream
+                # already running: a camera with Video Encryption on, whose prefix joined
+                # mid-GOP and carried none. The channel is the evidence -- a clear
+                # stream whose sets do not read is served as it arrives, and a key the
+                # prefix already tried without success is not tried again either. Engage
+                # now -- the decryptor syncs at the next NAL boundary, so the picture
+                # arrives with the keyframe that carried them -- and say what it means
+                # if it does not.
+                self._engage_ps_decryption(2)
+                _LOGGER.info(
+                    "[FFmpeg] %sthe stream's parameter sets arrived unreadable "
+                    "mid-session: decrypting from the next keyframe on. If no picture "
+                    "follows, the stored media key is not this camera's",
+                    self._label(),
+                )
+                return
             self._warn_unreadable_parameter_sets(inspector)
 
     def _warn_unreadable_parameter_sets(self, inspector: ProgramStreamInspector) -> None:
@@ -820,6 +1123,18 @@ class CloudSession:
         if self._warned_unreadable_sets:
             return
         self._warned_unreadable_sets = True
+        if self._media_key is not None:
+            _LOGGER.warning(
+                "[FFmpeg] %sthe camera's HEVC parameter sets do not read (%d refused, first: %s), "
+                "and the stored media key did not make them read either: the key is likely "
+                "not this camera's. Re-fetch it (remove %s's entry and restart) or turn Video "
+                "Encryption off for this camera in the EZVIZ app",
+                self._label(),
+                inspector.rejected,
+                inspector.rejection,
+                "the media key file",
+            )
+            return
         _LOGGER.warning(
             "[FFmpeg] %sthe camera's HEVC parameter sets do not read (%d refused, first: %s), "
             "so FFmpeg cannot decode this stream and they are not cached. That is what a "
@@ -842,9 +1157,19 @@ class CloudSession:
         if packet.channel not in _STREAM_CHANNELS:
             return None
         if packet.encrypted:
-            raise PyEzvizError(
-                "Received an encrypted VTM stream packet; media decryption is not implemented"
-            )
+            # The camera has Video Encryption on: the body arrives on the encrypted
+            # stream channel, with the container framing and NAL headers clear and the
+            # NAL bodies' leading bytes encrypted. With a key the session decrypts
+            # downstream; without one the stream is unusable and the message names the
+            # setting and the option that fixes it.
+            if self._media_key is None:
+                raise PyEzvizError(
+                    "Received an encrypted VTM stream packet, and no media key is "
+                    "configured: turn Video Encryption off for this camera in the EZVIZ "
+                    "app, or enable decrypt_encrypted_video so the bridge can fetch and "
+                    "use the camera's media key"
+                )
+            self._saw_encrypted = True
         self.metrics.video_packets += 1
         body = packet.body
         if body and _carries_media(body):
@@ -912,7 +1237,7 @@ class CloudSession:
                 payload[:_PACKET_DUMP_PAYLOAD].hex(" "),
             )
 
-    def _pump_vtm_to_ffmpeg(
+    def _pump_vtm_to_ffmpeg(  # noqa: PLR0912 - one pump, every packet's way through it
         self, packets: Iterator[Any], ffmpeg: subprocess.Popen[bytes], plan: _PayloadPlan
     ) -> None:
         """VTM packets -> FFmpeg's pipes, until the stream ends or the session aborts.
@@ -950,14 +1275,21 @@ class CloudSession:
             audio=self._audio_pipe,
             audio_depacketizer=audio_depacketizer,
             now=self._now,
+            video_transform=self._feed_video_decryptor,
         )
         # Armed only when there is an audio input to give up, and stopped by the teardown below.
         # A silent camera's audio must not be able to hold the video behind it, and only a
         # thread can notice that while the pump is blocked writing.
         stall_stop, stall_watchdog = self._start_stall_watchdog(sinks, audio_depacketizer)
         ps_inspector = ProgramStreamInspector() if plan.transport == "MPEG_PS" else None
+        # The inspector reads through its own decryptor when the session decrypts: the
+        # same deterministic walk over the same bytes, keeping a position of its own.
+        # `_engage_ps_decryption` makes it, at decision time or mid-stream -- reading
+        # the session's decryptor at call time is what lets a late engagement reach it.
         try:
-            self._observe_ps_parameter_sets(ps_inspector, plan.packets)
+            self._observe_ps_parameter_sets(
+                ps_inspector, self._inspect_bodies(self._inspect_decryptor, plan.packets)
+            )
             if audio_depacketizer is None:
                 self._replay_prefix(sinks, plan)
             else:
@@ -979,7 +1311,9 @@ class CloudSession:
                     break
                 body = self._accept(packet)
                 if body is not None:
-                    self._observe_ps_parameter_sets(ps_inspector, (body,))
+                    self._observe_ps_parameter_sets(
+                        ps_inspector, self._inspect_bodies(self._inspect_decryptor, (body,))
+                    )
                     sinks.feed(body)
         except (BrokenPipeError, ConnectionResetError):
             # FFmpeg is gone; the reader side reports why the session ended.
@@ -993,6 +1327,14 @@ class CloudSession:
             stall_stop.set()
             if stall_watchdog is not None:
                 stall_watchdog.join(timeout=_AUDIO_STALL_POLL + _WRITER_JOIN_TIMEOUT)
+            # Whatever the decryptors still hold is clear video the camera sent; it
+            # belongs in the pipe before the pipe closes, not lost to the teardown.
+            for decryptor in (self._ps_decryptor, self._rtp_decryptor):
+                if decryptor is not None:
+                    with suppress(OSError, ValueError):
+                        tail = decryptor.flush()
+                        if tail:
+                            video_sink.write(tail)
             # Before the report, and the order is the point: releasing the pipe is what turns the
             # audio still queued in it into a counted loss, and the report is where the count is
             # read. FFmpeg gets its EOF here rather than a few lines below, which is where it was
@@ -1135,6 +1477,15 @@ class CloudSession:
             if sinks.now() - sinks.audio_at > _AUDIO_STALL_SECONDS:
                 self._end_stalled_audio(sinks)
                 return
+
+    def _inspect_bodies(
+        self, decryptor: PsVideoDecryptor | None, bodies: Iterable[bytes]
+    ) -> tuple[bytes, ...]:
+        """The bodies as the parameter-set inspector should see them: decrypted, when
+        the session decrypts and the inspector has a decryptor of its own."""
+        if decryptor is None:
+            return tuple(bodies)
+        return tuple(decryptor.feed(body) for body in bodies)
 
     def _replay_prefix(
         self, sinks: _Sinks, plan: _PayloadPlan, *, audio: bool | None = None
@@ -1363,10 +1714,14 @@ class CloudSession:
 
         Keyed on the first VTM video packet rather than the first byte out, because
         FFmpeg needs a few frames before it emits anything and that delay is ours, not
-        the camera's.
+        the camera's. The check and the recording share a lock: the budget expiring and
+        the first video arriving are two threads racing over one verdict, and a session
+        that delivered a frame must not be closed -- and charged to the cooldown -- as
+        one that never woke.
         """
-        if self.metrics.first_video_at is None:
-            self.abort("no video")
+        with self._first_video_lock:
+            if self.metrics.first_video_at is None:
+                self.abort("no video")
 
     def _record(self, event: str) -> None:
         """Timestamp a lifecycle event and report it while it is happening."""
@@ -1374,7 +1729,8 @@ class CloudSession:
         if event == "opened":
             self.metrics.opened_at = elapsed
         elif event == "first-video":
-            self.metrics.first_video_at = elapsed
+            with self._first_video_lock:
+                self.metrics.first_video_at = elapsed
         elif event == "first-byte":
             self.metrics.first_byte_at = elapsed
         if self._on_event is not None:

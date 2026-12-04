@@ -18,10 +18,14 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib import metadata
+from pathlib import Path
 from types import FrameType
 
+from pyezvizapi.client import EzvizClient
+
 from .config import BridgeConfig, CameraConfig
-from .token import SESSION_REJECTED_EXIT, MfaRequiredError, TokenStore
+from .media_key import MediaKeyStore
+from .token import SESSION_REJECTED_EXIT, MfaRequiredError, TokenStore, read_token_file
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -81,6 +85,11 @@ class _Proxy:
         return min(FIRST_BACKOFF * 2 ** (self.failures - 1), MAX_BACKOFF)
 
 
+# Where the per-camera media keys and the cloud-request guard live, beside the token.
+DEFAULT_MEDIA_KEYS = Path("/data/ezviz_media_keys.json")
+DEFAULT_MEDIA_KEY_GUARD = Path("/data/ezviz_cloud_key_attempts.json")
+
+
 class Supervisor:
     """Starts the proxies and supervises them until asked to stop."""
 
@@ -91,6 +100,7 @@ class Supervisor:
         *,
         executable: str = sys.executable,
         monotonic: Callable[[], float] = time.monotonic,
+        media_keys: MediaKeyStore | None = None,
     ) -> None:
         self._config = config
         self._tokens = token_store
@@ -101,6 +111,7 @@ class Supervisor:
         self._proxies = [_Proxy(camera=camera) for camera in config.cameras]
         self._stopping = False
         self._fatal = False
+        self._media_keys = media_keys or MediaKeyStore(DEFAULT_MEDIA_KEYS, DEFAULT_MEDIA_KEY_GUARD)
 
     def run(self) -> int:
         """Supervise until a signal asks for shutdown. Returns a process exit code."""
@@ -223,6 +234,21 @@ class Supervisor:
             proxy.backoff,
         )
 
+    def _ensure_media_key(self, serial: str) -> None:
+        """Fetch this camera's media key from the cloud when it is not stored yet."""
+        if self._media_keys.get(serial):
+            return
+        token = read_token_file(self._tokens.path)
+        if token is None:
+            _LOGGER.warning(
+                "Camera %s: no stored EZVIZ token yet, so its media key cannot be "
+                "asked for this start.",
+                serial,
+            )
+            return
+        client = EzvizClient(token=dict(token), url=self._config.region)
+        self._media_keys.ensure(client, serial, code=self._config.media_key_code or None)
+
     def _start(self, proxy: _Proxy) -> None:
         """Refresh the token if needed, then start this camera's proxy."""
         try:
@@ -246,6 +272,22 @@ class Supervisor:
                 proxy.backoff,
             )
             return
+
+        if self._config.decrypt_encrypted_video:
+            # The key is fetched before the proxy starts, and its absence is not fatal:
+            # the proxy runs without it and refuses an encrypted stream with a message
+            # naming the option, exactly as it would with the option off. The fetch is
+            # wrapped for the same reason: a camera whose key cannot be had is not a
+            # reason to take the add-on down for every camera it serves.
+            try:
+                self._ensure_media_key(proxy.camera.serial)
+            except Exception as err:  # noqa: BLE001 - the reason is logged and survived
+                _LOGGER.error(
+                    "Camera %s: fetching its media key failed (%s); its stream refuses "
+                    "to play encrypted video until a restart fetches one.",
+                    proxy.camera.serial,
+                    err,
+                )
 
         command = [
             self._executable,
@@ -286,6 +328,10 @@ class Supervisor:
             command += ["--timeout-cooldown", f"{self._config.timeout_cooldown:g}"]
         if self._config.max_stream_duration is not None:
             command += ["--max-stream-duration", f"{self._config.max_stream_duration:g}"]
+        if self._config.decrypt_encrypted_video:
+            # Handed as a file rather than a value so the key stays out of the process
+            # table, the same rule the token follows.
+            command += ["--media-key-file", str(self._media_keys.path)]
 
         try:
             # stdout/stderr are inherited so the proxy's own messages land in the

@@ -213,6 +213,46 @@ def test_wait_for_cooldown_blocks_until_the_cooldown_elapses() -> None:
     server.server_close()
 
 
+def test_consecutive_failures_double_the_cooldown_up_to_the_cap() -> None:
+    """Each failed wake-up doubles the pause, so a sleeping camera gets minutes of peace.
+
+    A fixed cooldown would hold every failure back by the same short delay, and a
+    camera that stayed undeliverable would be knocked on every half minute, forever.
+    The cap keeps a long outage from growing the wait past `MAX_WAKE_COOLDOWN`.
+    """
+    server, clock = _cooldown_server(30.0)
+    durations = []
+    for _ in range(6):
+        server.start_cooldown()
+        durations.append(server._cooldown_until - clock.now())
+    assert durations == [30.0, 60.0, 120.0, 240.0, 300.0, 300.0]
+    assert server.wake_failures == 6
+    assert server.cooldown_remaining == 300.0
+    server.server_close()
+
+
+def test_no_video_arms_the_cooldown_like_a_camera_timeout() -> None:
+    """A camera that never woke holds the next wake-up back the same way."""
+    server, _clock = _cooldown_server(30.0)
+    assert proxy_module._on_no_video(server, 1) == "no video"
+    assert server.wake_failures == 1
+    assert server.cooldown_remaining == 30.0
+    server.server_close()
+
+
+def test_first_video_clears_the_failure_count() -> None:
+    """A camera that delivers again starts the next failure from the shortest pause."""
+    server, clock = _cooldown_server(30.0)
+    server.start_cooldown()
+    server.start_cooldown()
+    assert server.wake_failures == 2
+    server._on_session_event("first-video", 0.25)
+    assert server.wake_failures == 0
+    server.start_cooldown()
+    assert server._cooldown_until - clock.now() == 30.0
+    server.server_close()
+
+
 def test_wait_for_cooldown_returns_when_the_consumer_has_gone() -> None:
     """A consumer that leaves during the cooldown must not be made to wait for it."""
     server, clock = _cooldown_server(30.0)
@@ -530,6 +570,9 @@ def test_status_endpoint_reports_the_camera_state(
         assert payload["serial"] == "BB1234567"
         assert payload["active_connections"] == 0
         assert payload["open_sessions"] == 0
+        assert payload["sessions_opened"] == 0
+        assert payload["wake_failures"] == 0
+        assert payload["cooldown_remaining"] == 0.0
     finally:
         server.shutdown()
         thread.join(timeout=5)
@@ -569,3 +612,21 @@ def test_status_requests_are_logged_like_stream_connections(
         "status from=" in record.getMessage() and "conn=" in record.getMessage()
         for record in caplog.records
     )
+
+
+@pytest.mark.parametrize(
+    ("base", "failures", "expected"),
+    [
+        (30.0, 1, 30.0),
+        (30.0, 5, 300.0),
+        (30.0, 2000, 300.0),  # far past the clamp: the arithmetic must not overflow
+        (600.0, 1, 600.0),  # a configured base above the cap is honoured, never shortened
+        (600.0, 9, 600.0),
+    ],
+)
+def test_the_cooldown_duration_doubles_and_caps_honestly(
+    base: float, failures: int, expected: float
+) -> None:
+    """One computation, three properties: doubling, a cap that never shortens the
+    configured base, and an exponent that cannot overflow however long the outage."""
+    assert proxy_module._cooldown_duration(base, failures) == expected

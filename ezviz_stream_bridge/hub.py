@@ -109,6 +109,7 @@ class StreamHub:
         on_untrack: Callable[[CloudSession], None],
         on_camera_timeout: Callable[[int, DeviceException], str],
         on_cloud_error: Callable[[int, PyEzvizError], str],
+        on_no_video: Callable[[int], str],
         max_duration: float = 0,
     ) -> None:
         self._make_session = make_session
@@ -117,6 +118,7 @@ class StreamHub:
         self._on_untrack = on_untrack
         self._on_camera_timeout = on_camera_timeout
         self._on_cloud_error = on_cloud_error
+        self._on_no_video = on_no_video
         self._max_duration = max_duration
         self._condition = threading.Condition()
         self._subscribers: set[Subscription] = set()
@@ -227,6 +229,12 @@ class StreamHub:
                 _LOGGER.info("[VTM] conn=%d shared session opening", connection_id)
                 session.run(_HubOutput(self))  # type: ignore[arg-type]
             reason = session.abort_reason or "finished"
+            if reason == "no video":
+                # A camera that never woke looks asleep to the consumer's retry loop, exactly
+                # like a camera that fell offline mid-stream: the cooldown below is armed for
+                # both, or the reconnects would keep knocking on a sleeping camera without a
+                # pause.
+                reason = self._on_no_video(connection_id)
         except DeviceException as err:
             reason = self._on_camera_timeout(connection_id, err)
         except PyEzvizError as err:

@@ -221,6 +221,11 @@ class _Sinks:
     audio_depacketizer: AacHbrDepacketizer | None = None
     now: Callable[[], float] = time.monotonic
     audio_at: float = 0.0  # when audio was last written, for the stall check
+    # Applied to the video just before it reaches FFmpeg: the session's decryptor when
+    # the camera sends an encrypted stream, and identity otherwise. A callable rather
+    # than a decryptor object, because which decryptor runs is a session decision that
+    # can change mid-stream, and the transform has to read it as it happens.
+    video_transform: Callable[[bytes], bytes] | None = None
 
     def __post_init__(self) -> None:
         if self.audio is not None:
@@ -260,6 +265,8 @@ class _Sinks:
         if self.audio is not None:
             self.audio.flush()
         chunk = self.depacketizer.feed(body) if self.depacketizer is not None else body
+        if self.video_transform is not None:
+            chunk = self.video_transform(chunk)
         if chunk:
             self.video.write(chunk)
             self.video.flush()

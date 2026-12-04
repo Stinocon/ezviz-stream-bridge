@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from Crypto.Cipher import AES
 from pyezvizapi.exceptions import PyEzvizError
 from pyezvizapi.stream import VtmChannel
 
@@ -2369,3 +2370,306 @@ def test_an_unserved_payload_type_inside_the_window_is_not_blamed_on_the_window(
     line = next(line for line in _diagnostic_lines(caplog) if "was not served" in line)
     assert "started before the 2s audio window closed" in line, line
     assert "after the" not in line, "a window that was still open is not the cause"
+
+
+# -- encrypted streams (Video Encryption on) ------------------------------------------
+#
+# The camera keeps the container framing and the NAL headers clear and encrypts the
+# leading 4096 bytes of each NAL body, AES-ECB with the media key zero-padded to 16.
+# The fixtures below build exactly that from the real parameter sets the rest of the
+# file already uses.
+
+MEDIA_KEY = "ABCDEF"  # noqa: S105 - a test media key
+PS_PACK = bytes.fromhex("000001ba2100010001c33367")
+
+
+def _media_cipher() -> AES:
+    return AES.new(MEDIA_KEY.encode().ljust(16, b"\0")[:16], AES.MODE_ECB)
+
+
+def _encrypted_nal(unit: bytes) -> bytes:
+    """One HEVC NAL unit the way a camera with Video Encryption on sends it."""
+    body = unit[2:]
+    blocks = min(len(body), 4096) // 16
+    encrypted_body = (
+        _media_cipher().encrypt(body[: blocks * 16]) + body[blocks * 16 :]
+        if blocks
+        else body
+    )
+    return START_CODE + unit[:2] + encrypted_body
+
+
+def _encrypted_ps_bodies() -> list[FakePacket]:
+    """A program stream whose HEVC parameter sets are encrypted, in VTM bodies.
+
+    The slice behind the sets is clear, as the camera sends it: only the head of a body
+    is ever encrypted, and a slice body this short has none. It is also what closes the
+    PPS -- a set only reads once the next start code bounds it.
+    """
+    annexb = (
+        b"".join(_encrypted_nal(unit) for unit in (HEVC_VPS, HEVC_SPS, HEVC_PPS))
+        + START_CODE
+        + b"\x02\x01\x80"
+    )
+    pes = (
+        b"\x00\x00\x01\xe0"
+        + (len(annexb) + 3).to_bytes(2, "big")
+        + b"\x80\x00\x00"
+        + annexb
+    )
+    stream = PS_PACK + pes
+    size = -(-len(stream) // 4)
+    return [
+        FakePacket(channel=VtmChannel.ENCRYPTED_STREAM, body=stream[i : i + size])
+        for i in range(0, len(stream), size)
+    ]
+
+
+def test_an_encrypted_ps_stream_is_served_decrypted(vtm, fake_ffmpeg) -> None:
+    """The sets arrive unreadable and the channel says encrypted; the key makes them read.
+
+    The whole chain has to hold: the prefix is classified as MPEG-PS from its clear
+    framing, the unreadable sets send the session to the key, the decrypted sets are what
+    gets cached, and FFmpeg receives the stream decrypted.
+    """
+    vtm(_encrypted_ps_bodies(), silent_after=False)
+    session = CloudSession(
+        object(),
+        "BB1234567",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+        media_key=MEDIA_KEY,
+    )
+    sink = Sink()
+    thread, errors = run_in_thread(session, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert not thread.is_alive()
+    assert errors == []
+    # The clear parameter sets reached FFmpeg; the ciphertext did not.
+    assert HEVC_VPS in sink.data
+    assert HEVC_SPS in sink.data
+    assert _media_cipher().encrypt(HEVC_VPS[2:18]) not in sink.data
+    # And the cache holds them decrypted, for the joins that come without any.
+    cached = parameter_cache.cached_ps("BB1234567")
+    assert cached is not None
+    assert HEVC_VPS in cached.as_annex_b()
+    # The slice's one-byte body is a partial AES block: it rides inside the decryptor
+    # until the stream ends, and the teardown flush is what must still deliver it.
+    assert bytes(sink.data).endswith(b"\x02\x01\x80"), "the held tail never reached FFmpeg"
+
+
+def test_an_encrypted_stream_without_a_key_names_the_setting_and_the_option(
+    vtm, fake_ffmpeg
+) -> None:
+    made = vtm(_encrypted_ps_bodies(), silent_after=False)
+    session = CloudSession(object(), "BB1234567", ffmpeg_path=fake_ffmpeg, first_video_timeout=0)
+    sink = Sink()
+    thread, errors = run_in_thread(session, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert not thread.is_alive()
+    assert len(errors) == 1
+    assert "decrypt_encrypted_video" in str(errors[0])
+    assert made["stream"].closed
+
+
+H264_SPS_LONG = (
+    b"\x67\x4d\x00\x32\x8d\x8d\x40\x14\x07\x0b\x0b\x0c\x0d\xe1\xe2\xe3\xe4\xe5\xe6"
+)
+
+
+def _encrypted_h264_sps() -> bytes:
+    """An H.264 SPS long enough that its profile byte sits inside the first AES block.
+
+    The camera encrypts whole 16-byte blocks of the NAL body, so a set as short as the
+    eight-byte one the clear tests use never gets encrypted at all. Real SPSs run
+    longer than a block; this one is the shape that makes the clear detection fail and
+    the decrypted one succeed.
+    """
+    body = H264_SPS_LONG[1:]
+    return b"\x67" + _media_cipher().encrypt(body[:16]) + body[16:]
+
+
+def _encrypted_rtp_nal(unit: bytes) -> bytes:
+    """One NAL as an RTP payload: the unit itself, no Annex-B start code.
+
+    RTP carries the NAL bare -- the depacketizer adds the delimiter -- so an encrypted
+    one is the encrypted NAL with its header left clear, nothing more.
+    """
+    return _encrypted_nal(unit)[len(START_CODE):]
+
+
+def test_an_encrypted_h264_rtp_stream_is_named_by_the_key(vtm, fake_ffmpeg) -> None:
+    """An H.264 SPS cannot name its codec once encrypted -- its profile byte is body.
+
+    The clear detection finds nothing, so the key tries both header sizes, and the
+    candidate whose sets read once decrypted is the codec the plan names.
+    """
+    sps = _encrypted_h264_sps()
+    assert sps != H264_SPS_LONG, "the fixture must carry real ciphertext"
+    packets = [
+        FakePacket(channel=VtmChannel.ENCRYPTED_STREAM, body=rtp_packet(sps, payload_type=96))
+        for _ in range(4)
+    ]
+    vtm(packets, silent_after=False)
+    session = CloudSession(
+        object(),
+        "BB1234567",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+        media_key=MEDIA_KEY,
+    )
+    sink = Sink()
+    thread, errors = run_in_thread(session, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert not thread.is_alive()
+    assert errors == []
+    assert H264_SPS_LONG in sink.data, "the decrypted SPS never reached FFmpeg"
+    assert _encrypted_h264_sps() not in sink.data, "ciphertext must not reach FFmpeg"
+
+
+def test_an_encrypted_hevc_rtp_join_is_decrypted_on_the_cached_sets(
+    vtm, fake_ffmpeg
+) -> None:
+    """The session that opens the stream caches its sets decrypted; a join uses them.
+
+    The join carries slices only, so nothing in its own prefix can prove the key: the
+    channel says encrypted and the cache says HEVC, and those two together have to be
+    enough to decrypt -- or every join of an encrypted RTP camera serves a clear
+    prelude followed by nothing.
+    """
+    slice_unit = b"\x26\x01\x80" + b"\x55" * 100
+    first_packets = [
+        FakePacket(
+            channel=VtmChannel.ENCRYPTED_STREAM, body=rtp_packet(_encrypted_rtp_nal(unit))
+        )
+        for unit in (HEVC_VPS, HEVC_SPS, HEVC_PPS, slice_unit)
+    ]
+    vtm(first_packets, silent_after=False)
+    opener = CloudSession(
+        object(),
+        "RR1234567",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+        media_key=MEDIA_KEY,
+    )
+    sink = Sink()
+    thread, _errors = run_in_thread(opener, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+    assert not thread.is_alive()
+    # The opener's sets are cached decrypted, or the join has nothing to open on.
+    cached = parameter_cache.cached("RR1234567")
+    assert cached is not None
+    assert HEVC_VPS in cached[2]
+
+    # The join: slices only, nothing readable in its prefix.
+    join_packets = [
+        FakePacket(
+            channel=VtmChannel.ENCRYPTED_STREAM, body=rtp_packet(_encrypted_rtp_nal(slice_unit))
+        )
+        for _ in range(4)
+    ]
+    vtm(join_packets, silent_after=False)
+    join = CloudSession(
+        object(),
+        "RR1234567",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+        media_key=MEDIA_KEY,
+    )
+    join_sink = Sink()
+    join_thread, join_errors = run_in_thread(join, join_sink)
+    join_thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert not join_thread.is_alive()
+    assert join_errors == []
+    # The cached sets opened the stream, and the slices arrived decrypted behind them.
+    assert HEVC_VPS in join_sink.data
+    assert slice_unit in join_sink.data, "the encrypted slices were never decrypted"
+    assert _encrypted_rtp_nal(slice_unit) not in join_sink.data
+
+
+def _ps_bodies_of(annexb: bytes, count: int = 4) -> list[FakePacket]:
+    """An Annex-B elementary stream wrapped in one video PES, split across VTM bodies."""
+    pes = (
+        b"\x00\x00\x01\xe0"
+        + (len(annexb) + 3).to_bytes(2, "big")
+        + b"\x80\x00\x00"
+        + annexb
+    )
+    stream = PS_PACK + pes
+    size = -(-len(stream) // count)
+    return [
+        FakePacket(channel=VtmChannel.ENCRYPTED_STREAM, body=stream[i : i + size])
+        for i in range(0, len(stream), size)
+    ]
+
+
+def test_an_encrypted_ps_join_mid_gop_engages_and_caches_the_next_keyframe(
+    vtm, fake_ffmpeg
+) -> None:
+    """The join that carries no sets at all: the channel is the only evidence.
+
+    The prefix is slices, so nothing proves the key -- the encrypted channel and the
+    camera's key decide together, decryption starts from the join, and the keyframe
+    that follows has to reach the parameter-set inspector decrypted, or this session
+    warms no cache and the next join starts as blind as this one.
+    """
+    slice_unit = b"\x26\x01\x80" + b"\x55" * 100
+    join_bodies = _ps_bodies_of(_encrypted_nal(slice_unit), count=2) * 4
+    keyframe = _ps_bodies_of(
+        b"".join(_encrypted_nal(u) for u in (HEVC_VPS, HEVC_SPS, HEVC_PPS))
+        + _encrypted_nal(slice_unit),
+        count=2,
+    )
+    vtm(join_bodies + keyframe, silent_after=False)
+    session = CloudSession(
+        object(),
+        "PJ1234567",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+        media_key=MEDIA_KEY,
+    )
+    sink = Sink()
+    thread, errors = run_in_thread(session, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert not thread.is_alive()
+    assert errors == []
+    assert slice_unit in sink.data, "the joined slices were served still encrypted"
+    assert _encrypted_nal(slice_unit) not in sink.data
+    # The keyframe's sets reached the inspector decrypted, and the cache holds them.
+    cached = parameter_cache.cached_ps("PJ1234567")
+    assert cached is not None, "the session that engaged never cached the keyframe's sets"
+    assert HEVC_VPS in cached.as_annex_b()
+
+
+def test_a_key_that_failed_the_prefix_trial_is_not_engaged_mid_stream(
+    vtm, fake_ffmpeg
+) -> None:
+    """A wrong key names itself once, at the trial -- and never decrypts with it.
+
+    Engaging the same key a function call later would corrupt a stream that was being
+    served as it arrived: the trial's refusal is a verdict about the key, and the
+    mid-stream observer has to respect it.
+    """
+    bodies = _encrypted_ps_bodies()
+    vtm(bodies, silent_after=False)
+    session = CloudSession(
+        object(),
+        "BB1234567",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+        media_key="WRONGKEY",  # noqa: S106 - the point of the test
+    )
+    sink = Sink()
+    thread, errors = run_in_thread(session, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert not thread.is_alive()
+    assert errors == []
+    assert session._ps_decryptor is None, "a refused key must not be engaged later"
+    # Served as it arrived: the ciphertext is what the consumer got.
+    assert bytes(sink.data) == b"".join(body.body for body in bodies)

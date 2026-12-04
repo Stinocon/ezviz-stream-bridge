@@ -56,6 +56,13 @@ class BridgeConfig:
     cameras: tuple[CameraConfig, ...]
     log_level: str
     log_ffmpeg_stderr: bool = False
+    # Serve a camera with Video Encryption on: its NAL bodies are AES-encrypted with the
+    # camera's media key, which the supervisor fetches from the cloud and keeps on /data.
+    # None means the option was not set at all; the add-on always writes it.
+    decrypt_encrypted_video: bool | None = None
+    # The verification code from EZVIZ's email, when the cloud asks for one before
+    # releasing a media key. Left empty normally; the log says when it is needed.
+    media_key_code: str = ""
     # Seconds the bridge reads ahead for the camera's audio before it starts FFmpeg. None means
     # the option was not set at all, and the proxy's own default applies: the add-on always
     # writes it because `config.yaml` declares it, but a hand-written options.json need not.
@@ -114,6 +121,10 @@ class BridgeConfig:
             cameras=cameras,
             log_level=log_level,
             log_ffmpeg_stderr=cls._as_bool(options.get("log_ffmpeg_stderr")),
+            decrypt_encrypted_video=cls._as_optional_bool(
+                options.get("decrypt_encrypted_video")
+            ),
+            media_key_code=str(options.get("media_key_code") or "").strip(),
             audio_window=cls._as_seconds(options.get("audio_window"), "audio_window"),
             first_video_timeout=cls._as_seconds(
                 options.get("first_video_timeout"), "first_video_timeout"
@@ -156,6 +167,18 @@ class BridgeConfig:
         if isinstance(value, str):
             return value.strip().lower() in {"1", "true", "yes", "on"}
         return bool(value)
+
+    @staticmethod
+    def _as_optional_bool(value: Any) -> bool | None:
+        """Read a boolean option that is genuinely optional, so its default has one home.
+
+        None and the empty string mean "not set": the proxy's own default then applies,
+        which is off. Written as its own rule rather than reusing `_as_bool` so a
+        hand-written options.json cannot silently turn a missing option into on.
+        """
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        return BridgeConfig._as_bool(value)
 
     @staticmethod
     def _camera(entry: Any, index: int) -> CameraConfig:
