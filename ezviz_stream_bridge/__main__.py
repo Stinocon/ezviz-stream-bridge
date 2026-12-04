@@ -9,6 +9,7 @@ from typing import Any
 
 from pyezvizapi.client import EzvizClient
 
+from . import __version__
 from .config import DEFAULT_REGION, BridgeConfig, ConfigError, load_options
 from .devices import list_account_cameras
 from .log import configure_logging
@@ -43,6 +44,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=DEFAULT_TOKEN,
         help=f"where the EZVIZ session token is kept (default: {DEFAULT_TOKEN})",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser.parse_args(argv)
 
 

@@ -25,6 +25,10 @@ _LEVELS = {
 }
 
 
+# The level names the add-on options accept; anything else falls back to INFO.
+KNOWN_LEVELS = frozenset(_LEVELS)
+
+
 def level_for(name: str) -> int:
     """Return the logging level for an add-on log level name, INFO if unknown."""
     return _LEVELS.get(name.strip().lower(), logging.INFO)

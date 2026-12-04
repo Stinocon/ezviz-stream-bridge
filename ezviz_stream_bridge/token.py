@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -132,6 +133,9 @@ class TokenStore:
         self._username = username
         self._password = password
         self._region = region
+        # One writer per process is the design (only the supervisor writes), but the lock
+        # makes the unlink/open/replace sequence airtight even if that ever changes.
+        self._write_lock = threading.Lock()
 
     @property
     def path(self) -> Path:
@@ -250,10 +254,31 @@ class TokenStore:
 
     def _write(self, token: dict[str, Any]) -> None:
         """Write the token so a crash mid-write cannot leave a corrupt file."""
+        with self._write_lock:
+            self._write_locked(token)
+
+    def _write_locked(self, token: dict[str, Any]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self._path.with_suffix(self._path.suffix + ".tmp")
-        temporary.write_text(json.dumps(token), encoding="utf-8")
         # The token is a bearer credential for the whole EZVIZ account, not just this
-        # camera: it stays readable by its owner only.
+        # camera, so it must never exist with the umask's default permissions -- not even
+        # for the moment between the write and a chmod. The mode belongs to the open, and
+        # O_EXCL after the unlink means a symlink planted at the tmp path fails the open
+        # instead of being written through. The chmod afterwards normalizes what a
+        # restrictive umask may have stripped from the mode.
+        temporary.unlink(missing_ok=True)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        owned = False
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                owned = True  # from here the with owns the descriptor
+                handle.write(json.dumps(token))
+        except BaseException:
+            # A partial write must not leave a tmp behind (the next write would O_EXCL
+            # refuse to reuse it) nor leak the descriptor if fdopen itself failed.
+            if not owned:
+                os.close(descriptor)
+            temporary.unlink(missing_ok=True)
+            raise
         os.chmod(temporary, 0o600)
         temporary.replace(self._path)

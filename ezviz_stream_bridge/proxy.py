@@ -27,7 +27,9 @@ it. See `session.py`.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import itertools
+import json
 import logging
 import math
 import select
@@ -43,6 +45,7 @@ from urllib.parse import urlparse
 from pyezvizapi.client import EzvizClient
 from pyezvizapi.exceptions import DeviceException, PyEzvizError
 
+from . import __version__
 from .hub import StreamHub, Subscription
 from .log import configure_logging, level_for
 from .session import DEFAULT_AUDIO_WINDOW, DEFAULT_FIRST_VIDEO_TIMEOUT, CloudSession
@@ -103,6 +106,7 @@ class ProxyServer(ThreadingHTTPServer):
         self.audio_window = audio_window
         self._now = monotonic
         self._sleep = sleep
+        self._started_at = monotonic()
         self._cooldown_until = 0.0
         self._cooldown_lock = threading.Lock()
         self._ids = itertools.count(1)
@@ -136,6 +140,23 @@ class ProxyServer(ThreadingHTTPServer):
     def next_id(self) -> int:
         """A monotonically increasing connection id for correlating log lines."""
         return next(self._ids)
+
+    @property
+    def active(self) -> int:
+        """How many HTTP consumers are connected right now."""
+        with self._active_lock:
+            return self._active
+
+    @property
+    def session_count(self) -> int:
+        """How many cloud sessions are in flight."""
+        with self._active_lock:
+            return len(self._sessions)
+
+    @property
+    def uptime(self) -> float:
+        """Seconds since the proxy started."""
+        return self._now() - self._started_at
 
     def opened(self) -> int:
         """Record a new active connection and return the new active count."""
@@ -249,6 +270,12 @@ def watch_peer(sock: socket.socket, stop: threading.Event, on_gone: Callable[[],
                 return
         except (BlockingIOError, InterruptedError):
             continue
+        except TimeoutError:
+            # select reported the socket readable but the byte was not there by the time
+            # recv ran. That is a spurious wakeup, not a close -- and TimeoutError is an
+            # OSError subclass, so it has to be caught before the OSError below or a healthy
+            # consumer would be read as gone.
+            continue
         except OSError:
             on_gone()
             return
@@ -328,7 +355,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802, PLR0912, PLR0915 - one complete HTTP lifecycle
         server = cast(ProxyServer, self.server)
-        if urlparse(self.path).path != server.path:
+        path = urlparse(self.path).path
+        if path.rstrip("/") == "/status":
+            # The status client going away mid-answer is the same outcome as a stream
+            # client that disconnects, and at status size there is nothing worth a log line.
+            with contextlib.suppress(OSError):
+                self._send_status(server)
+            return
+        if path != server.path:
             self.send_error(404, "Stream not found")
             return
 
@@ -424,6 +458,32 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 remaining,
             )
 
+    def _send_status(self, server: ProxyServer) -> None:
+        """A small JSON status on the same port as the stream, for whoever mapped it.
+
+        It answers "who is watching this camera right now" without digging through the log.
+        The port is only reachable once mapped, and the stream on it is unauthenticated
+        anyway -- but note this endpoint does name the serial, which is also the stream's
+        path, so it should not be mapped onto an untrusted network.
+        """
+        payload = json.dumps(
+            {
+                "serial": server.serial,
+                "active_connections": server.active,
+                "open_sessions": server.session_count,
+                "uptime_seconds": round(server.uptime, 3),
+            }
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(payload)))
+        # One answer per connection: a status client that holds the socket open must not
+        # park a handler thread, the way an HTTP/1.1 keep-alive would.
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(payload)
+
     def log_message(self, format: str, *args: Any) -> None:
         # Silence BaseHTTPRequestHandler's default per-request line: this handler emits
         # its own richer connect/close lines above, and the default one would duplicate
@@ -465,6 +525,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         prog="ezviz-stream-bridge-proxy",
         description="Instrumented MPEG-TS proxy for one EZVIZ camera.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--serial", required=True)
     parser.add_argument("--host", default="0.0.0.0")  # noqa: S104 - see supervisor note
     parser.add_argument("--port", type=int, required=True)
@@ -523,6 +584,11 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     configure_logging(level_for(args.log_level))
     path = args.path or f"/{args.serial}.ts"
+    # Normalized the way the HTTP layer sees it (leading slashes collapse), so //status
+    # cannot slip past the guard and end up shadowed by the status endpoint.
+    if ("/" + path.lstrip("/")).rstrip("/") == "/status":
+        _LOGGER.error("--path /status is reserved for the proxy's status endpoint.")
+        return 1
 
     try:
         client = _load_client(args.token_file, args.region)
@@ -553,6 +619,13 @@ def main(argv: list[str] | None = None) -> int:
         args.host,
         args.port,
         path,
+    )
+    # Said once at start-up because a restart is the one moment the cache is empty: a join
+    # that starts mid-GOP before any session has opened the stream has no parameter sets to
+    # be handed, and its consumer sees nothing until the next keyframe-bearing session.
+    _LOGGER.info(
+        "Parameter-set cache starts cold: a mid-GOP join may produce no video until a "
+        "session opens the stream with its own parameter sets."
     )
     try:
         server.serve_forever()

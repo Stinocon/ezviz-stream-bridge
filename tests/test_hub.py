@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from types import SimpleNamespace
 
+import pytest
+
+from ezviz_stream_bridge import hub as hub_module
 from ezviz_stream_bridge.hub import StreamHub, Subscription
 
 
@@ -26,7 +30,9 @@ class _FakeSession:
         self.finished.set()
 
 
-def _hub(*, max_duration: float = 0) -> tuple[StreamHub, list[_FakeSession]]:
+def _hub(
+    *, max_duration: float = 0, before_start: object = None
+) -> tuple[StreamHub, list[_FakeSession]]:
     sessions: list[_FakeSession] = []
 
     def make_session(_connection_id: int) -> _FakeSession:
@@ -37,7 +43,7 @@ def _hub(*, max_duration: float = 0) -> tuple[StreamHub, list[_FakeSession]]:
     return (
         StreamHub(
             make_session=make_session,  # type: ignore[arg-type]
-            before_start=lambda _session: None,
+            before_start=before_start or (lambda _session: None),  # type: ignore[arg-type]
             on_track=lambda _session: None,
             on_untrack=lambda _session: None,
             on_camera_timeout=lambda _conn_id, _err: "camera timeout",
@@ -93,6 +99,63 @@ def test_last_consumer_leaving_aborts_upstream_and_next_join_starts_a_new_one() 
     finally:
         hub.unsubscribe(second)
     assert second.session.finished.wait(2)
+
+
+def test_a_new_consumer_waits_out_an_aborted_session_instead_of_joining_it() -> None:
+    """An aborted session with a consumer still on it is dying, not joinable.
+
+    Joining it would hand the newcomer a replay tail and then an immediate end; waiting
+    for the producer to clear starts a fresh session instead.
+    """
+    hub, sessions = _hub()
+    first = hub.subscribe(1)
+    _wait_for_data(first)
+    first.session.abort("client gone")
+
+    second = hub.subscribe(2)
+    try:
+        assert len(sessions) == 2
+        assert second.session is not first.session
+    finally:
+        hub.unsubscribe(second)
+        hub.unsubscribe(first)
+
+
+def test_a_stuck_producer_is_called_out_and_the_wait_falls_back_to_joining(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """If a producer ever stops honoring abort, subscribers must not wait forever silently.
+
+    Past the warn threshold the subscribe gives up waiting and joins the aborted session
+    (the old behavior) with a warning in the log, instead of wedging every later consumer.
+    """
+    monkeypatch.setattr(hub_module, "_SUBSCRIBE_WAIT_POLL", 0.01)
+    monkeypatch.setattr(hub_module, "_SUBSCRIBE_WAIT_WARN", 0.05)
+    release = threading.Event()
+    hub, sessions = _hub(before_start=lambda _session: release.wait(10))
+
+    first = hub.subscribe(1)
+    first.session.abort("client gone")
+    with caplog.at_level(logging.WARNING):
+        second = hub.subscribe(2)
+
+    try:
+        assert second.session is first.session
+        assert len(sessions) == 1
+        assert any("aborted but its producer" in record.getMessage() for record in caplog.records)
+    finally:
+        release.set()
+        hub.unsubscribe(second)
+        hub.unsubscribe(first)
+    # run() is never reached while before_start blocks, so wait on the producer clearing.
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        with hub._condition:
+            if hub._producer is None:
+                break
+        time.sleep(0.01)
+    else:
+        raise AssertionError("the stuck producer never cleared after being released")
 
 
 def test_max_stream_duration_closes_every_consumer_and_is_measured_from_start() -> None:

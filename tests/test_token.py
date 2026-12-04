@@ -8,6 +8,8 @@ read as an expired session.
 from __future__ import annotations
 
 import json
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -255,3 +257,42 @@ def test_a_cloud_error_during_the_check_keeps_the_token(
 
     assert client.logins == 0
     assert json.loads(store.path.read_text())["session_id"] == "old"
+
+
+def test_the_written_token_file_is_owner_only(tmp_path: Path, client: type[_Client]) -> None:
+    """The token is a bearer credential for the whole account.
+
+    It has to be created with owner-only permissions from the first byte, not written
+    with the umask's defaults and chmod'ed a moment later.
+    """
+    client.renew_to = "renewed"
+    store = _store(tmp_path / "ezviz_token.json")
+
+    store.ensure()
+
+    assert json.loads(store.path.read_text())["session_id"] == "renewed"
+    assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
+
+
+def test_the_token_tmp_file_is_owner_only_at_creation_not_only_after_chmod(
+    tmp_path: Path, client: type[_Client], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The mode has to be right at the open, not just after the trailing chmod.
+
+    Spying on chmod catches the moment: the file must already be 0o600 when chmod runs,
+    which is what makes the window between write and chmod harmless.
+    """
+    client.renew_to = "renewed"
+    store = _store(tmp_path / "ezviz_token.json")
+    seen: dict[str, int] = {}
+    real_chmod = os.chmod
+
+    def spy(path: object, mode: int, **kwargs: object) -> None:
+        seen["at_chmod"] = stat.S_IMODE(os.stat(path).st_mode)  # type: ignore[arg-type]
+        real_chmod(path, mode, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "chmod", spy)
+
+    store.ensure()
+
+    assert seen["at_chmod"] == 0o600

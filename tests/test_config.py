@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 import pytest
 
@@ -35,6 +36,28 @@ def test_defaults_are_filled_in() -> None:
     assert config.cameras[0].port == FIRST_PORT
     assert config.cameras[0].path == "/BB1234567.ts"
     assert config.log_ffmpeg_stderr is False
+
+
+def test_an_unknown_log_level_warns_and_falls_back_to_info(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A typo'd level used to fall back to info silently; now the log says it did."""
+    with caplog.at_level(logging.WARNING):
+        config = BridgeConfig.from_options(_options(log_level="debuf"))
+
+    assert config.log_level == "info"
+    assert any("debuf" in record.getMessage() for record in caplog.records)
+
+
+def test_a_padded_log_level_is_accepted_without_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """level_for strips, so from_options has to strip too or the two disagree."""
+    with caplog.at_level(logging.WARNING):
+        config = BridgeConfig.from_options(_options(log_level=" debug "))
+
+    assert config.log_level == "debug"
+    assert not any("log_level" in record.getMessage() for record in caplog.records)
 
 
 def test_log_ffmpeg_stderr_is_read_when_set() -> None:

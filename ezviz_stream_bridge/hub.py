@@ -16,6 +16,12 @@ _LOGGER = logging.getLogger(__name__)
 _REPLAY_BYTES = 512 * 1024
 _SUBSCRIBER_BYTES = 1024 * 1024
 
+# A new consumer waits out an aborted session by polling the condition; these are the poll
+# step and the point past which the wait is said out loud, because a producer that never
+# clears would otherwise wedge every later subscribe without a trace.
+_SUBSCRIBE_WAIT_POLL = 5.0
+_SUBSCRIBE_WAIT_WARN = 60.0
+
 
 class Subscription:
     """One bounded reader of a shared remuxed stream."""
@@ -121,13 +127,30 @@ class StreamHub:
     def subscribe(self, connection_id: int) -> Subscription:
         """Join the active stream, or start one if the camera currently has no consumers."""
         with self._condition:
+            # Wait out a session that is already aborted, whatever is still subscribed to it:
+            # joining a dying session hands the consumer a replay tail and then an immediate
+            # end, where waiting a moment for the producer to clear starts a fresh one. The
+            # producer's teardown always clears and notifies, so the wait ends -- but only
+            # because the callbacks honor abort; the warn below is the visible sign if one
+            # of them ever stops doing that. Narrow residual race: abort() does not take
+            # this lock, so a session aborted a moment after the check still joins briefly.
+            wait_started = time.monotonic()
             while (
                 self._producer is not None
-                and not self._subscribers
                 and self._session is not None
                 and self._session.abort_reason is not None
             ):
-                self._condition.wait()
+                self._condition.wait(timeout=_SUBSCRIBE_WAIT_POLL)
+                # Elapsed, not poll steps: a notify per unsubscribe would otherwise count
+                # as waited time and trip the warn long before the producer is actually stuck.
+                waited = time.monotonic() - wait_started
+                if waited >= _SUBSCRIBE_WAIT_WARN:
+                    _LOGGER.warning(
+                        "A shared stream session is aborted but its producer has not "
+                        "finished after %.0fs; new consumers are waiting for it to clear.",
+                        waited,
+                    )
+                    break
 
             if self._producer is None:
                 session = self._make_session(connection_id)

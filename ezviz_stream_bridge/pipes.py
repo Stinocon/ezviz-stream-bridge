@@ -74,8 +74,9 @@ class _AudioPipe:
             self._pending.append(frames)
             self._pending_bytes += len(frames)
             while self._pending_bytes > _AUDIO_PENDING_BYTES and len(self._pending) > 1:
-                self.dropped += len(self._pending.popleft())
-                self._pending_bytes = sum(len(chunk) for chunk in self._pending)
+                dropped = self._pending.popleft()
+                self.dropped += len(dropped)
+                self._pending_bytes -= len(dropped)
             self._drain()
 
     def flush(self) -> None:

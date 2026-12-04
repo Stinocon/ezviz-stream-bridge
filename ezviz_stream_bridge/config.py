@@ -9,10 +9,15 @@ seconds after start-up.
 from __future__ import annotations
 
 import json
+import logging
 import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from .log import KNOWN_LEVELS
+
+_LOGGER = logging.getLogger(__name__)
 
 # The add-on declares these ports in `config.yaml`, and Home Assistant only allows
 # ports that are declared there. Validating the choice against the same range means
@@ -94,12 +99,20 @@ class BridgeConfig:
                 "needs its own, because each one is served by its own process."
             )
 
+        # Same normalization level_for applies, so the two never disagree about a name.
+        log_level = str(options.get("log_level") or "info").strip().lower()
+        if log_level not in KNOWN_LEVELS:
+            # level_for would fall back to info anyway; saying so is the difference between
+            # a configured level that works and one that silently does not.
+            _LOGGER.warning("Unknown log_level %r: using 'info'.", log_level)
+            log_level = "info"
+
         return cls(
             username=username,
             password=password,
             region=region,
             cameras=cameras,
-            log_level=str(options.get("log_level") or "info").lower(),
+            log_level=log_level,
             log_ffmpeg_stderr=cls._as_bool(options.get("log_ffmpeg_stderr")),
             audio_window=cls._as_seconds(options.get("audio_window"), "audio_window"),
             first_video_timeout=cls._as_seconds(

@@ -1242,6 +1242,8 @@ class CloudSession:
         }
         video = self._media.get(plan.payload_type)
         video_at = video.first if video is not None else 0.0
+        audio_span = self._media.get(audio.payload_type) if audio is not None else None
+        audio_at = audio_span.first if audio_span is not None else video_at
         if audio is not None:
             source = (
                 "channels read from the stream"
@@ -1261,7 +1263,7 @@ class CloudSession:
                 audio.aus,
                 audio.dropped,
                 self._packet_cadence(audio.payload_type),
-                self._media[audio.payload_type].first,
+                audio_at,
                 video_at,
             )
             if self._audio_ended_at is not None:

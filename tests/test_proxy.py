@@ -8,6 +8,7 @@ counter that the logs report, which must stay correct under concurrent connect/c
 from __future__ import annotations
 
 import http.client
+import json
 import logging
 import socket
 import threading
@@ -17,6 +18,7 @@ from pathlib import Path
 import pytest
 from pyezvizapi.exceptions import EzvizAuthTokenExpired, PyEzvizError
 
+from ezviz_stream_bridge import __version__
 from ezviz_stream_bridge import proxy as proxy_module
 from ezviz_stream_bridge.proxy import PEER_POLL_INTERVAL, ProxyServer, _parse_args, watch_peer
 from ezviz_stream_bridge.session import CloudSession, SessionMetrics
@@ -104,6 +106,40 @@ def test_watch_peer_ignores_a_client_that_sends_something() -> None:
     watcher.start()
     try:
         far.send(b"unexpected")
+        assert not gone.wait(PEER_POLL_INTERVAL * 3)
+    finally:
+        stop.set()
+        watcher.join(timeout=2.0)
+        near.close()
+        far.close()
+
+
+def test_watch_peer_treats_a_socket_timeout_as_a_spurious_wakeup() -> None:
+    """select reported the socket readable but recv timed out: not a disconnect.
+
+    TimeoutError is an OSError subclass, so it has to be caught before the OSError
+    branch or a healthy consumer would be read as gone.
+    """
+
+    class TimeoutSocket:
+        def __init__(self, sock: socket.socket) -> None:
+            self._sock = sock
+
+        def fileno(self) -> int:
+            return self._sock.fileno()
+
+        def recv(self, *_args: object, **_kwargs: object) -> bytes:
+            raise TimeoutError("timed out")
+
+    near, far = socket.socketpair()
+    stop = threading.Event()
+    gone = threading.Event()
+    watcher = threading.Thread(
+        target=watch_peer, args=(TimeoutSocket(near), stop, gone.set), daemon=True  # type: ignore[arg-type]
+    )
+    watcher.start()
+    try:
+        far.send(b"x")  # make the socket readable, so select returns and recv times out
         assert not gone.wait(PEER_POLL_INTERVAL * 3)
     finally:
         stop.set()
@@ -450,3 +486,63 @@ def test_a_restart_is_requested_once_however_many_streams_ask(server: ProxyServe
 
     assert server.restart_requested
     assert calls == [1]
+
+
+def test_version_flag_prints_the_installed_version_and_exits(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        _parse_args(_duration_args(tmp_path, "--timeout-cooldown", "0") + ["--version"])
+
+    assert exc.value.code == 0
+    assert capsys.readouterr().out.strip().endswith(__version__)
+
+
+def test_status_endpoint_reports_the_camera_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """`/status` answers who is watching and for how long, without touching the stream path."""
+    result, thread = _serve(monkeypatch, tmp_path)
+    server = result["server"]
+    port = server.server_address[1]
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/status")
+        response = conn.getresponse()
+        body = response.read()
+        # A trailing slash is the same endpoint, not a 404 with a misleading message.
+        conn.request("GET", "/status/")
+        response2 = conn.getresponse()
+        body2 = response2.read()
+        conn.close()
+
+        assert response.status == 200
+        assert response.getheader("Content-Type") == "application/json"
+        assert response2.status == 200
+        payload = json.loads(body)
+        payload2 = json.loads(body2)
+        assert payload["uptime_seconds"] >= 0
+        # uptime moves between the two requests; everything else must be identical.
+        del payload["uptime_seconds"]
+        del payload2["uptime_seconds"]
+        assert payload2 == payload
+        assert payload["serial"] == "BB1234567"
+        assert payload["active_connections"] == 0
+        assert payload["open_sessions"] == 0
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+
+
+def test_status_path_is_reserved_and_refused_as_a_stream_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """--path /status would shadow the status endpoint; refuse it at start-up."""
+    monkeypatch.setattr(proxy_module, "_load_client", lambda *_args: object())
+    monkeypatch.setattr(proxy_module, "configure_logging", lambda _level: None)
+    argv = _duration_args(tmp_path, "--timeout-cooldown", "0")
+    argv[argv.index("--port") + 1] = "0"
+    argv += ["--path", "/status"]
+
+    assert proxy_module.main(argv) == 1
