@@ -267,6 +267,12 @@ consumer's request headers to the log.
 it the leading packets of any payload that is not MPEG-PS, and — for a session that carries more
 than one RTP payload type — the first bytes of each type's first media packet, up to six types.
 
+The stream's port also answers `GET /status` with a small JSON document (the camera's serial,
+how many consumers are connected, how many cloud sessions are open, uptime) — handy to check
+"is anything watching this camera", logged like any other connection. `/status` is a reserved
+path: `--path /status` is refused at start-up. The stream port is unauthenticated, so map it
+only on a trusted network.
+
 ## Investigation tools
 
 The probes used to establish what this device does and does not expose. Run them against your

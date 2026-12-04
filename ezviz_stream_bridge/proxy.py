@@ -357,6 +357,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         server = cast(ProxyServer, self.server)
         path = urlparse(self.path).path
         if path.rstrip("/") == "/status":
+            # Logged like a stream connection, so a probe of the port is visible in the log
+            # instead of silently answering.
+            _LOGGER.info(
+                "[HTTP] conn=%d status from=%s ua=%s",
+                server.next_id(),
+                self.client_address[0],
+                self.headers.get("User-Agent", "-"),
+            )
             # The status client going away mid-answer is the same outcome as a stream
             # client that disconnects, and at status size there is nothing worth a log line.
             with contextlib.suppress(OSError):

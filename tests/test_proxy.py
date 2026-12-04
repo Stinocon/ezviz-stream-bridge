@@ -325,10 +325,11 @@ def _serve(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[dict, threa
     argv[argv.index("--port") + 1] = "0"
     thread = threading.Thread(target=lambda: result.update(code=proxy_module.main(argv)))
     thread.start()
-    for _ in range(200):
-        if created:
-            break
+    deadline = time.monotonic() + 2
+    while not created and time.monotonic() < deadline:
         time.sleep(0.01)
+    if not created:
+        pytest.fail("proxy main() did not construct the server within 2s")
     result["server"] = created[0]
     return result, thread
 
@@ -546,3 +547,25 @@ def test_status_path_is_reserved_and_refused_as_a_stream_path(
     argv += ["--path", "/status"]
 
     assert proxy_module.main(argv) == 1
+
+
+def test_status_requests_are_logged_like_stream_connections(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A probe of /status must leave a trace, not silently answer."""
+    caplog.set_level(logging.INFO)
+    result, thread = _serve(monkeypatch, tmp_path)
+    server = result["server"]
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.request("GET", "/status")
+        conn.getresponse().read()
+        conn.close()
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+
+    assert any(
+        "status from=" in record.getMessage() and "conn=" in record.getMessage()
+        for record in caplog.records
+    )
