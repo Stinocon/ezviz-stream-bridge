@@ -329,3 +329,41 @@ def test_no_stored_token_means_no_key_request_and_a_saying_so(
     assert any(
         "media key cannot be asked for" in record.getMessage() for record in caplog.records
     )
+
+
+def test_a_typed_verification_code_is_stored_without_asking_the_cloud(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The code in the options is the key; the cloud is not asked, so no email."""
+
+    def fake_popen(command: list[str]) -> _FakeProcess:
+        return _FakeProcess()
+
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", fake_popen)
+    built: list[str] = []
+    monkeypatch.setattr(
+        supervisor_module, "EzvizClient", lambda **_kwargs: built.append("made") or object()
+    )
+    # A stored token is not needed on this path; reading one would prove a cloud ask.
+    monkeypatch.setattr(
+        supervisor_module,
+        "read_token_file",
+        lambda _path: (_ for _ in ()).throw(AssertionError("no token read")),
+    )
+    options: dict[str, object] = {
+        "username": "user@example.com",
+        "password": "secret",
+        "cameras": [{"serial": "BB1234567", "port": 8558, "verification_code": "THECODE"}],
+        "decrypt_encrypted_video": True,
+    }
+    keys = supervisor_module.MediaKeyStore(
+        tmp_path / "keys.json", tmp_path / "attempts.json"
+    )
+    supervisor = Supervisor(  # type: ignore[arg-type]
+        BridgeConfig.from_options(options), _FakeTokens(), media_keys=keys
+    )
+
+    supervisor._start(supervisor._proxies[0])
+
+    assert built == []
+    assert keys.get("BB1234567") == "THECODE"

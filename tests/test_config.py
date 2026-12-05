@@ -262,3 +262,17 @@ def test_media_key_code_reads_a_trimmed_string(raw: object, expected: str) -> No
     config = BridgeConfig.from_options(options)
 
     assert config.media_key_code == expected
+
+
+def test_a_camera_verification_code_is_read_stripped() -> None:
+    config = BridgeConfig.from_options(
+        _options(cameras=[{"serial": "BB1234567", "verification_code": "  ab12  "}])
+    )
+
+    assert config.cameras[0].verification_code == "ab12"
+
+
+def test_a_camera_without_a_verification_code_defaults_to_empty() -> None:
+    config = BridgeConfig.from_options(_options(cameras=[{"serial": "BB1234567"}]))
+
+    assert config.cameras[0].verification_code == ""

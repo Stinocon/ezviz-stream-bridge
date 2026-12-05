@@ -97,6 +97,36 @@ class MediaKeyStore:
         with self._lock:
             return _read_json(self._path).get(serial) or None
 
+    def store_local(self, serial: str, code: str) -> str:
+        """Store a verification code typed in the add-on options as this camera's key.
+
+        The code printed on the device -- or whatever the EZVIZ app now shows for it,
+        since the app can change it -- is what the camera actually encrypts with, and
+        the cloud's `encryptkey` can be a stale copy of an older one. So it takes
+        precedence over anything stored and the cloud is never asked: no request, no
+        verification email, no guard. The code itself is never logged.
+        """
+        with self._lock:
+            keys = _read_json(self._path)
+            keys[serial] = code
+            try:
+                _write_json_owner_only(self._path, keys)
+            except OSError as err:
+                # Stored-or-not, the code is returned: this run can serve the camera
+                # with it, and the next start tries to store it again.
+                _LOGGER.error(
+                    "Camera %s: its verification code could not be stored (%s); it "
+                    "serves this run only.",
+                    serial,
+                    err,
+                )
+            _LOGGER.info(
+                "Camera %s: using the verification code from the add-on options as "
+                "its media key.",
+                serial,
+            )
+            return code
+
     def ensure(
         self,
         client: Any,

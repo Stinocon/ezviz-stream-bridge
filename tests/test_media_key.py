@@ -196,3 +196,16 @@ def test_a_stale_code_cannot_erase_an_earlier_refusals_latch(tmp_path: Path) -> 
     # The stale-code attempt is gone; the refusal's latch is not.
     assert store.ensure(codeless, SERIAL, now=lambda: 1_000_000.0 + 120) is None
     assert codeless.calls == []
+
+
+def test_a_typed_code_is_stored_owner_only_and_wins_over_a_fetched_key(
+    tmp_path: Path,
+) -> None:
+    """The cloud's copy can be stale; the code typed in the options is the truth."""
+    store = _store(tmp_path)
+    store.ensure(FakeClient(), SERIAL)
+
+    assert store.store_local(SERIAL, "the-printed-code") == "the-printed-code"
+
+    assert store.get(SERIAL) == "the-printed-code"
+    assert stat.S_IMODE((tmp_path / "keys.json").stat().st_mode) == 0o600

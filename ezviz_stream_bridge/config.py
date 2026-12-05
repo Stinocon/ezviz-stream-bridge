@@ -39,6 +39,11 @@ class CameraConfig:
 
     serial: str
     port: int
+    # The verification code printed on the device (or set in the EZVIZ app), for a
+    # camera with Video Encryption on. The camera encrypts with this code padded to
+    # 16 bytes, while the cloud's copy of the key can be stale -- so when this is
+    # set it is used as the media key and the cloud is never asked for one.
+    verification_code: str = ""
 
     @property
     def path(self) -> str:
@@ -212,7 +217,11 @@ class BridgeConfig:
                 "outside that range would serve a stream nothing could reach."
             )
 
-        return CameraConfig(serial=serial, port=port)
+        # Left as typed, spaces stripped: the code is case-sensitive key material, so
+        # upper-casing it here would silently turn a correct code into a wrong one.
+        verification_code = str(entry.get("verification_code") or "").strip()
+
+        return CameraConfig(serial=serial, port=port, verification_code=verification_code)
 
 
 def load_options(path: Path) -> dict[str, Any]:

@@ -38,12 +38,13 @@ full measured account of why, so nobody has to repeat the work.
   Assistant's own EZVIZ integration requires the same, and rejects OAuth accounts too.) The way
   round it is to log in by hand once and place the token file yourself; renewal is automatic
   from there.
-- **Video encryption off** for the camera. Encrypted video needs the camera's media key, and
-  the cloud only releases it to a rights-elevated session — the request returns
-  `resultCode 20002` and emails a code, which again nobody is there to read. An HEVC camera
-  that still has it on is recognised by its parameter sets, which keep their NAL headers and
-  read as noise after them: the session then says so, naming the setting, and caches nothing
-  (`hevc.py`).
+- **Video encryption** can stay on: `decrypt_encrypted_video` serves the camera decrypted. The
+  camera encrypts each NAL body's head with its verification code, and the easiest key is that
+  code itself — put it in the camera's `verification_code` option and the cloud is never even
+  asked for a key. Without one, the bridge asks the cloud; that request may instead email a code
+  (`resultCode 20002`), and `media_key_code` carries it on the next start. An encrypted stream
+  without a key that decrypts is recognised by its parameter sets, which keep their NAL headers
+  and read as noise after them: the session then says so (`hevc.py`).
 
 The camera's six-letter verification code is **not** needed and is not the account password.
 
@@ -233,7 +234,7 @@ ezviz-stream-bridge --options ./options.json --token-file ./ezviz_token.json
   "username": "your@email.example",
   "password": "your-account-password",
   "region": "apiieu.ezvizlife.com",
-  "cameras": [{ "serial": "BB1234567", "port": 8558 }],
+  "cameras": [{ "serial": "BB1234567", "port": 8558, "verification_code": "ABCDEF" }],
   "log_level": "info",
   "log_ffmpeg_stderr": false,
   "audio_window": 2

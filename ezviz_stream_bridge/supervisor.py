@@ -234,8 +234,18 @@ class Supervisor:
             proxy.backoff,
         )
 
-    def _ensure_media_key(self, serial: str) -> None:
-        """Fetch this camera's media key from the cloud when it is not stored yet."""
+    def _ensure_media_key(self, camera: CameraConfig) -> None:
+        """Make sure this camera's media key is where the proxy reads it.
+
+        A verification code typed in the options wins over the cloud: the camera
+        encrypts with that code, and the cloud's copy of the key can be stale -- so
+        it is stored and the cloud is not asked at all, which also means no
+        verification email can be triggered on this path.
+        """
+        if camera.verification_code:
+            self._media_keys.store_local(camera.serial, camera.verification_code)
+            return
+        serial = camera.serial
         if self._media_keys.get(serial):
             return
         token = read_token_file(self._tokens.path)
@@ -280,7 +290,7 @@ class Supervisor:
             # wrapped for the same reason: a camera whose key cannot be had is not a
             # reason to take the add-on down for every camera it serves.
             try:
-                self._ensure_media_key(proxy.camera.serial)
+                self._ensure_media_key(proxy.camera)
             except Exception as err:  # noqa: BLE001 - the reason is logged and survived
                 _LOGGER.error(
                     "Camera %s: fetching its media key failed (%s); its stream refuses "
