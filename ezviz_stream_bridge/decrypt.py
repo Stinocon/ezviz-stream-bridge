@@ -52,6 +52,21 @@ def _cipher(key: bytes) -> AES:
     return AES.new(key, AES.MODE_ECB)
 
 
+def _opens_with_start_code(payload: bytes) -> bool:
+    """Whether `payload` begins with an Annex-B start code: two or more zeros then 1.
+
+    The number of leading zeros is the delimiter's own business -- Annex-B allows any
+    -- so the scan counts them rather than matching a fixed prefix.
+    """
+    zeros = 0
+    for byte in payload[:8]:
+        if byte == 0:
+            zeros += 1
+        else:
+            return byte == 1 and zeros >= 2
+    return False
+
+
 def media_aes_key(key: str) -> bytes:
     """The camera's media key as AES material: zero-padded or truncated to 16 bytes."""
     return key.encode().ljust(16, b"\0")[:16]
@@ -220,6 +235,22 @@ class NalBodyDecryptor:
             boundary -= 1
         return boundary
 
+    @property
+    def in_nal(self) -> bool:
+        """Whether a NAL body is open: one whose payload straddled the last packet."""
+        return self._in_nal
+
+    def wants_payload(self, payload: bytes) -> bool:
+        """Whether a video PES payload is this decryptor's to decrypt.
+
+        A real video payload either opens with an Annex-B start code or continues a
+        NAL already in flight; anything else is bytes the camera did not frame this
+        way -- the payload of a fake PES header that a start-code look-alike inside
+        audio noise raised -- and feeding it would decrypt bytes at an alignment the
+        camera never used, corrupting whatever real NAL they happened to overlap.
+        """
+        return self._in_nal or _opens_with_start_code(payload)
+
     def flush(self) -> bytes:
         """Whatever a feed held back, ended the way the stream did.
 
@@ -358,7 +389,13 @@ class PsVideoDecryptor:
                     return
                 length = int.from_bytes(view[start + 4 : start + 6], "big")
                 video = _VIDEO_MIN <= code <= _VIDEO_MAX
-                if length == 0 and video:
+                if length == 0:
+                    # An unbounded packet ends at the next system start code -- video or
+                    # not. Ending a non-video one at its header instead leaves the walker
+                    # scanning inside the audio payload, where a start-code look-alike in
+                    # the bytes of an AAC frame parses as a PES header: a fake video PES
+                    # whose length reaches into the next video packet's ciphertext then
+                    # decrypts those bytes at an alignment the camera never used.
                     boundary = _next_system_start(view, start + 6)
                     if boundary < 0:
                         return  # the packet ends at a start code that has not arrived yet
@@ -374,29 +411,30 @@ class PsVideoDecryptor:
                     if bounds is not None:
                         lo, hi = bounds
                         payload = bytes(view[start + lo : start + hi])
-                        transformed = self._nal.feed(payload)
-                        delta = len(transformed) - len(payload)
-                        view[start + lo : start + hi] = transformed
-                        if bounded and delta:
-                            # The packet now carries a different number of bytes than
-                            # the camera said: fewer when a partial block left with
-                            # this payload, to come back with the next video one, more
-                            # when that block came back here. A length that no longer
-                            # fits its sixteen bits turns the packet unbounded, which
-                            # MPEG allows for video and the next system start code
-                            # ends anyway.
-                            new_length = length + delta
-                            if 0 < new_length <= _PES_PACKET_LENGTH_MAX:
-                                view[start + 4 : start + 6] = new_length.to_bytes(2, "big")
-                            else:
-                                view[start + 4 : start + 6] = b"\x00\x00"
-                        self._last_video_bounded = bounded
-                        self._last_video_pes = (
-                            start + 4,  # the length field
-                            start + lo + len(transformed),  # where the payload now ends
-                        )
-                        self._cursor = start + lo + len(transformed)
-                        continue
+                        if self._nal.wants_payload(payload):
+                            transformed = self._nal.feed(payload)
+                            delta = len(transformed) - len(payload)
+                            view[start + lo : start + hi] = transformed
+                            if bounded and delta:
+                                # The packet now carries a different number of bytes than
+                                # the camera said: fewer when a partial block left with
+                                # this payload, to come back with the next video one, more
+                                # when that block came back here. A length that no longer
+                                # fits its sixteen bits turns the packet unbounded, which
+                                # MPEG allows for video and the next system start code
+                                # ends anyway.
+                                new_length = length + delta
+                                if 0 < new_length <= _PES_PACKET_LENGTH_MAX:
+                                    view[start + 4 : start + 6] = new_length.to_bytes(2, "big")
+                                else:
+                                    view[start + 4 : start + 6] = b"\x00\x00"
+                            self._last_video_bounded = bounded
+                            self._last_video_pes = (
+                                start + 4,  # the length field
+                                start + lo + len(transformed),  # where the payload now ends
+                            )
+                            self._cursor = start + lo + len(transformed)
+                            continue
                 self._cursor = packet_end
                 continue
             # Other start codes carry no length: pass the marker on and keep scanning.

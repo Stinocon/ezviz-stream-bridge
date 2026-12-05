@@ -168,6 +168,10 @@ _FFMPEG_STDERR_JOIN_TIMEOUT = 2.0
 # It is bounded by the VTM framing itself: a 16-bit length, so under 64 KiB per packet.
 _PREFIX_PACKETS = 8
 
+# HEVC's NAL header is two bytes, H.264's one: the sizes the decrypt trial tries, in this
+# order, and the one whose reading the failure diagnostic reports.
+_HEVC_NAL_HEADER_BYTES = 2
+
 # The transport line answers "what is this payload?" with the first 24 bytes. For a payload the
 # remux cannot use, that is not enough to answer the next question -- where does the video
 # actually start, and what codec is it? An RTP header is 12 bytes plus up to 60 bytes of CSRC
@@ -1056,10 +1060,10 @@ class CloudSession:
         the failure indistinguishable from a wrong key.
         """
         data = b"".join(packets)
-        # The loop always runs at least once, so this is only the type checker's
-        # placeholder for the inspector of the last trial.
-        trial = ProgramStreamInspector()
-        for header_size in (2, 1):
+        # The HEVC trial is the first and the one that names a real failure; the
+        # placeholder only satisfies the type checker, the loop always runs.
+        first_trial = ProgramStreamInspector()
+        for header_size in (_HEVC_NAL_HEADER_BYTES, 1):
             decrypted = decrypt_ps(data, self._media_key, nalu_header_size=header_size)
             trial = ProgramStreamInspector()
             current = trial.feed(decrypted)
@@ -1073,12 +1077,18 @@ class CloudSession:
                     self._label(),
                 )
                 return None
+            if header_size == _HEVC_NAL_HEADER_BYTES:
+                first_trial = trial
         at = data.find(b"\x00\x00\x01\x40")
-        region = b"" if at < 0 else data[max(0, at - 64) : at + 256]
-        rejection = trial.rejection or "no parameter set was found in the decrypted prefix"
+        # Generous on purpose: the story of a miswalked prefix usually begins well
+        # before the sets -- the audio packet, the system header -- and the bytes are
+        # what turns a guess into a reproduction.
+        region = b"" if at < 0 else data[max(0, at - 512) : at + 256]
+        rejection = first_trial.rejection or "no parameter set was found in the decrypted prefix"
         return (
-            f"the decrypted prefix's own reading: {trial.rejected} refused, first: "
-            f"{rejection}; bytes around the first VPS: {region.hex(' ')}"
+            f"the HEVC trial's own reading of the decrypted prefix: "
+            f"{first_trial.rejected} refused, first: {rejection}; bytes around the "
+            f"first VPS: {region.hex(' ')}"
         )
 
     def _feed_video_decryptor(self, chunk: bytes) -> bytes:

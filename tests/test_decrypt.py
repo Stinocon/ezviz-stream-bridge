@@ -424,3 +424,61 @@ def test_the_stream_ending_inside_a_start_code_leaves_the_clear_tail_clear(
     out = decryptor.feed(stream) + decryptor.flush()
 
     assert out == stream
+
+
+def _unbounded_audio(payload: bytes) -> bytes:
+    """An audio PES with no length: unbounded, ended by whatever start code follows."""
+    return b"\x00\x00\x01\xc0\x00\x00\x80\x00\x00" + payload
+
+
+def test_a_fake_pes_inside_an_unbounded_audio_packet_cannot_split_a_set() -> None:
+    """The regression this file exists for.
+
+    An unbounded audio PES used to end at its own header, leaving the walker scanning
+    inside the AAC payload; there a start-code look-alike plus two noise bytes read as
+    a video PES, and when its length field happened to end inside the parameter-set
+    ciphertext, the decryptor decrypted those bytes at an alignment the camera never
+    used -- a correct key producing a refused VPS. The unbounded packet now ends at
+    the next system start code, so the audio is never scanned and the fake cannot be
+    raised; and even a fake raised elsewhere is refused by the payload gate below.
+    """
+    units = [VPS, SPS, PPS]
+    video = _pes(_annexb(units, 2))
+    noise = bytearray(b"\x5c" * 300)
+    # The VPS ciphertext begins past the PES header, the start code and the NAL header.
+    vps_ct_at = len(PACK) + len(_unbounded_audio(bytes(noise))) + 9 + len(START) + 2
+    fake_at = len(PACK) + 9 + 100  # inside the audio payload
+    fake_end = vps_ct_at + 5  # inside the ciphertext's first block
+    noise[100:106] = b"\x00\x00\x01\xe0" + (fake_end - fake_at - 6).to_bytes(2, "big")
+
+    decrypted = decrypt_ps(PACK + _unbounded_audio(bytes(noise)) + video, KEY)
+
+    # The corruption the bug allowed is gone: nothing is decrypted at a wrong
+    # alignment, so the stream leaves exactly as it arrived. The price of a fake
+    # whose bounds swallow the real packet is an honest miss -- the ciphertext
+    # stays ciphertext, readable as such, and the next keyframe's own packets
+    # say what this one's could not.
+    assert decrypted == PACK + _unbounded_audio(bytes(noise)) + video
+
+
+def test_a_video_pes_whose_payload_opens_with_noise_is_not_fed_to_the_decryptor() -> None:
+    """A fake video PES is one thing the camera never sent; its payload is not a NAL's.
+
+    Without the gate, a fake raised from anywhere at all consumes the bytes at its
+    payload bounds as if they were a NAL continuation, decrypting them at an
+    alignment the camera never used. The payload either opens with a start code or
+    continues a NAL in flight; anything else passes through untouched.
+    """
+    units = [VPS, SPS, PPS]
+    video = _pes(_annexb(units, 2))
+    # A bounded fake video PES whose payload is pure noise and ends inside the VPS.
+    vps_ct_at = len(PACK) + 9 + 9 + len(START) + 2
+    fake_len = vps_ct_at + 5 - 9 - 6
+    fake = b"\x00\x00\x01\xe0" + fake_len.to_bytes(2, "big") + b"\x80\x00\x00" + b"\x5c" * (
+        fake_len - 3
+    )
+
+    decrypted = decrypt_ps(PACK + fake + video, KEY)
+
+    # The fake passes through as it arrived, and every real set still decrypts.
+    assert _elementary(decrypted) == fake[9:] + b"".join(START + unit for unit in units)

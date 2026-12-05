@@ -171,7 +171,12 @@ class ProgramStreamInspector:
                 if len(self._pending) < 6:
                     return
                 length = int.from_bytes(self._pending[4:6], "big")
-                if length == 0 and _VIDEO_MIN <= code <= _VIDEO_MAX:
+                if length == 0:
+                    # An unbounded packet ends at the next system start code, video or
+                    # not -- the decryptor's walker ends one the same way. Ending a
+                    # non-video one at its header instead scans inside the audio
+                    # payload, where a start-code look-alike in the bytes of an AAC
+                    # frame raises a PES that never existed.
                     boundary = _next_system_start(self._pending, 6)
                     if boundary < 0:
                         return
