@@ -824,13 +824,15 @@ class CloudSession:
             # first question is whether they read once decrypted: that is what a camera
             # with Video Encryption on sends, and the cached sets of an earlier session
             # would not help -- the camera's own come after them, under the same ids.
-            if self._media_key is not None and self._try_decrypt_ps_prefix(packets):
-                return _PayloadPlan("MPEG_PS", _MPEG_PS_DEMUXER, None, None, packets)
+            trial_failure = None
             if self._media_key is not None:
+                trial_failure = self._try_decrypt_ps_prefix(packets)
+                if trial_failure is None:
+                    return _PayloadPlan("MPEG_PS", _MPEG_PS_DEMUXER, None, None, packets)
                 # The key had its trial and the sets still do not read: it is not this
                 # camera's, and the mid-stream observer must not engage it either.
                 self._ps_key_refused = True
-            self._warn_unreadable_parameter_sets(inspector)
+            self._warn_unreadable_parameter_sets(inspector, trial_failure)
             return _PayloadPlan("MPEG_PS", _MPEG_PS_DEMUXER, None, None, packets)
         if self._saw_encrypted and self._media_key is not None:
             # Encrypted stream channel, no sets in the prefix to prove the key with: a
@@ -1040,19 +1042,27 @@ class CloudSession:
                 self._media_key, nalu_header_size=nalu_header_size
             )
 
-    def _try_decrypt_ps_prefix(self, packets: tuple[bytes, ...]) -> bool:
+    def _try_decrypt_ps_prefix(self, packets: tuple[bytes, ...]) -> str | None:
         """Decrypt a prefix whose parameter sets did not read, and see whether they do.
 
         The header size is part of the trial -- HEVC first, because every PS camera of
         this family so far is HEVC, H.264 second. Engaging means every body is decrypted
         ahead of the parameter-set inspector and of FFmpeg alike, and the sets the
         stream opened with are cached already decrypted.
+
+        Returns None when the trial succeeded and decryption is engaged; otherwise the
+        reading the trial itself made of the decrypted prefix, and the bytes around
+        its parameter sets, so the log names where the key failed instead of leaving
+        the failure indistinguishable from a wrong key.
         """
         data = b"".join(packets)
+        # The loop always runs at least once, so this is only the type checker's
+        # placeholder for the inspector of the last trial.
+        trial = ProgramStreamInspector()
         for header_size in (2, 1):
             decrypted = decrypt_ps(data, self._media_key, nalu_header_size=header_size)
-            inspector = ProgramStreamInspector()
-            current = inspector.feed(decrypted)
+            trial = ProgramStreamInspector()
+            current = trial.feed(decrypted)
             if current is not None:
                 self._engage_ps_decryption(header_size)
                 self._remember_ps_parameter_sets(current)
@@ -1062,8 +1072,14 @@ class CloudSession:
                     "served decrypted",
                     self._label(),
                 )
-                return True
-        return False
+                return None
+        at = data.find(b"\x00\x00\x01\x40")
+        region = b"" if at < 0 else data[max(0, at - 64) : at + 256]
+        rejection = trial.rejection or "no parameter set was found in the decrypted prefix"
+        return (
+            f"the decrypted prefix's own reading: {trial.rejected} refused, first: "
+            f"{rejection}; bytes around the first VPS: {region.hex(' ')}"
+        )
 
     def _feed_video_decryptor(self, chunk: bytes) -> bytes:
         """The video-path transform: clear bytes out, whatever the camera sent in.
@@ -1112,13 +1128,20 @@ class CloudSession:
                 return
             self._warn_unreadable_parameter_sets(inspector)
 
-    def _warn_unreadable_parameter_sets(self, inspector: ProgramStreamInspector) -> None:
+    def _warn_unreadable_parameter_sets(
+        self, inspector: ProgramStreamInspector, trial_failure: str | None = None
+    ) -> None:
         """Say, once per session, that the camera's HEVC parameter sets do not read, and why.
 
         The FFmpeg errors this replaces as the first thing in the log -- `VPS 6 does not
         exist`, `PPS id out of range` -- name the symptom and not the cause, and the cause is
         nearly always one setting on the camera. The sets are not cached either: handing them
         to the next join would only repeat the failure there.
+
+        `trial_failure` carries what the key trial itself saw in the decrypted prefix: the
+        check its sets failed and the bytes around them, so a failure that is not a wrong
+        key -- a stream the decryptor walks differently than the camera writes it -- says
+        so in the log instead of reading as one.
         """
         if self._warned_unreadable_sets:
             return
@@ -1130,10 +1153,11 @@ class CloudSession:
                 "not this camera's -- the cloud's copy can be stale. Put the camera's "
                 "verification code (the add-on's verification_code option, printed on the "
                 "device) in and restart, or turn Video Encryption off for this camera in "
-                "the EZVIZ app",
+                "the EZVIZ app. %s",
                 self._label(),
                 inspector.rejected,
                 inspector.rejection,
+                trial_failure or "",
             )
             return
         _LOGGER.warning(
