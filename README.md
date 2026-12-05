@@ -34,10 +34,11 @@ full measured account of why, so nobody has to repeat the work.
 
 ## Before it can work: two EZVIZ app settings
 
-- **Two-step verification off** on the EZVIZ account. Nothing here can type a code in. (Home
-  Assistant's own EZVIZ integration requires the same, and rejects OAuth accounts too.) The way
-  round it is to log in by hand once and place the token file yourself; renewal is automatic
-  from there.
+- **Two-step verification** can be on. A fresh login may email the account a verification
+  code; put it in the `mfa_code` option, restart, and clear it once the login succeeds. Between
+  logins the stored session is renewed in place, so the second factor almost never comes up.
+  (Home Assistant's own EZVIZ integration requires two-step verification off, and rejects OAuth
+  accounts too — this bridge works with it on.)
 - **Video encryption** can stay on: `decrypt_encrypted_video` serves the camera decrypted. The
   camera encrypts each NAL body's head with its verification code, and the easiest key is that
   code itself — put it in the camera's `verification_code` option and the cloud is never even

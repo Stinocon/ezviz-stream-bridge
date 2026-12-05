@@ -51,10 +51,12 @@ def read_token_file(path: Path) -> dict[str, Any] | None:
 
 
 class MfaRequiredError(Exception):
-    """The account asks for a verification code, which an add-on cannot answer.
+    """The account asks for a verification code, and the configured one does not answer.
 
     Raised as its own type because it is the one failure the user has to act on
-    rather than wait out, and the remedy is different from every other login error.
+    rather than wait out: no code was configured, or the one that was is wrong or
+    expired. The remedy is different from every other login error, and retrying
+    cannot help, so the supervisor stops instead of backing off.
     """
 
 
@@ -128,11 +130,18 @@ class TokenStore:
         username: str,
         password: str,
         region: str,
+        mfa_code: str = "",
     ) -> None:
         self._path = path
         self._username = username
         self._password = password
         self._region = region
+        # The verification code from the add-on's mfa_code option, when the account is
+        # protected by two-factor authentication. Empty for accounts without it, and
+        # normally empty for accounts with it too: a code is only asked for when the
+        # stored token dies, and clearing the option after it worked keeps an old code
+        # from being tried by a later login.
+        self._mfa_code = mfa_code
         # One writer per process is the design (only the supervisor writes), but the lock
         # makes the unlink/open/replace sequence airtight even if that ever changes.
         self._write_lock = threading.Lock()
@@ -237,20 +246,50 @@ class TokenStore:
     def _login(self) -> None:
         """Log in with the configured credentials and store the new token."""
         client = EzvizClient(self._username, self._password, self._region)
+        # A configured code goes straight into the login. Trying a plain login first
+        # and only then the code would make the cloud email a fresh code -- and a
+        # fresh code can retire the one the user is holding.
+        code = self._mfa_code.strip()
         try:
-            client.login()
+            sms_code: int | None = int(code) if code else None
+        except ValueError as err:
+            raise MfaRequiredError(
+                f"mfa_code is not the number from EZVIZ's email ({code!r}): put the "
+                "code the account emailed you in the add-on's mfa_code option, or "
+                "clear the option if this account does not use two-factor."
+            ) from err
+        try:
+            if sms_code is None:
+                client.login()
+            else:
+                client.login(sms_code=sms_code)
         except EzvizAuthVerificationCode as err:
             raise MfaRequiredError(
-                "the EZVIZ account asked for a verification code. An add-on cannot "
-                "type one in, so either turn off two-factor authentication for this "
-                "account, or log in once with `pyezvizapi -u ... -p ... --save-token "
-                f"--token-file {self._path}` and copy the resulting file into place."
+                "the EZVIZ account asked for a verification code, and EZVIZ has "
+                "emailed one. Put it in the add-on's mfa_code option and restart; "
+                "clear the option once the login has succeeded, so an old code is "
+                "never tried again."
             ) from err
         except PyEzvizError as err:
+            # pyezvizapi answers a refused code with this one plain error, and it is
+            # the only shape that says "the code, not the account or the network".
+            if "MFA code is invalid" in str(err):
+                raise MfaRequiredError(
+                    "the verification code in mfa_code was refused: it is wrong, it "
+                    "has expired, or this account does not use two-factor. Clear the "
+                    "option and restart to have EZVIZ email a fresh one."
+                ) from err
             raise RuntimeError(f"EZVIZ login failed: {err}") from err
 
         self._write(client.export_token())
-        _LOGGER.info("Logged in to EZVIZ as %s.", self._username)
+        if code:
+            _LOGGER.info(
+                "Logged in to EZVIZ as %s with the verification code: clear the "
+                "mfa_code option now.",
+                self._username,
+            )
+        else:
+            _LOGGER.info("Logged in to EZVIZ as %s.", self._username)
 
     def _write(self, token: dict[str, Any]) -> None:
         """Write the token so a crash mid-write cannot leave a corrupt file."""

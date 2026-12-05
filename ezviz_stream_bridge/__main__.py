@@ -80,6 +80,7 @@ def main(argv: list[str] | None = None) -> int:
         username=config.username,
         password=config.password,
         region=config.region,
+        mfa_code=config.mfa_code,
     )
 
     return Supervisor(config, tokens).run()
@@ -128,7 +129,13 @@ def _client_for_listing(options: dict[str, Any], token_file: Path) -> EzvizClien
         return None
 
     client = EzvizClient(username, password, region)
-    client.login()
+    # A configured code goes straight into the login, for the same reason as in the
+    # token store: a plain login first would make the cloud email a fresh code.
+    code = str(options.get("mfa_code") or "").strip()
+    if code:
+        client.login(sms_code=int(code))
+    else:
+        client.login()
     return client
 
 

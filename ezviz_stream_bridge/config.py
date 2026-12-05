@@ -68,6 +68,10 @@ class BridgeConfig:
     # The verification code from EZVIZ's email, when the cloud asks for one before
     # releasing a media key. Left empty normally; the log says when it is needed.
     media_key_code: str = ""
+    # The verification code from EZVIZ's email, when the account is protected by
+    # two-factor authentication and a fresh login is needed. Left empty normally --
+    # and cleared after use, so an old code is never tried by a later login.
+    mfa_code: str = ""
     # Seconds the bridge reads ahead for the camera's audio before it starts FFmpeg. None means
     # the option was not set at all, and the proxy's own default applies: the add-on always
     # writes it because `config.yaml` declares it, but a hand-written options.json need not.
@@ -130,6 +134,7 @@ class BridgeConfig:
                 options.get("decrypt_encrypted_video")
             ),
             media_key_code=str(options.get("media_key_code") or "").strip(),
+            mfa_code=str(options.get("mfa_code") or "").strip(),
             audio_window=cls._as_seconds(options.get("audio_window"), "audio_window"),
             first_video_timeout=cls._as_seconds(
                 options.get("first_video_timeout"), "first_video_timeout"

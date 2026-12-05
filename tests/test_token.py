@@ -16,6 +16,7 @@ import pytest
 from pyezvizapi.exceptions import (
     DeviceException,
     EzvizAuthTokenExpired,
+    EzvizAuthVerificationCode,
     HTTPError,
     PyEzvizError,
 )
@@ -23,6 +24,7 @@ from pyezvizapi.exceptions import (
 from ezviz_stream_bridge import token as token_module
 from ezviz_stream_bridge.token import (
     _UNAUTHENTICATED_STATUS,
+    MfaRequiredError,
     TokenStore,
     _http_status,
     session_rejected,
@@ -174,6 +176,11 @@ class _Client:
     renew_to: str | None = None
     fail_with: BaseException | None = None
     logins = 0
+    login_codes: tuple[int | None, ...] = ()
+    # What a login raises: separately for the plain one and the one with a code, so a
+    # test can prove the code went straight in rather than through a refused plain login.
+    plain_login_error: BaseException | None = None
+    code_login_error: BaseException | None = None
 
     def __init__(self, *args: object, token: dict | None = None, url: str = "") -> None:
         self._token = dict(token or {})
@@ -185,8 +192,12 @@ class _Client:
             self._token["session_id"] = type(self).renew_to
         return {}
 
-    def login(self) -> None:
+    def login(self, sms_code: int | None = None) -> None:
         type(self).logins += 1
+        type(self).login_codes = (*type(self).login_codes, sms_code)
+        error = type(self).plain_login_error if sms_code is None else type(self).code_login_error
+        if error is not None:
+            raise error
         self._token = {"session_id": "from-login", "rf_session_id": "rf"}
 
     def export_token(self) -> dict:
@@ -296,3 +307,93 @@ def test_the_token_tmp_file_is_owner_only_at_creation_not_only_after_chmod(
     store.ensure()
 
     assert seen["at_chmod"] == 0o600
+
+
+# -- two-factor accounts ------------------------------------------------------------------------
+
+
+def _mfa_store(path: Path, *, mfa_code: str = "") -> TokenStore:
+    return TokenStore(
+        path,
+        username="user@example.com",
+        password="secret",  # noqa: S106 - a test credential
+        region="apiieu",
+        mfa_code=mfa_code,
+    )
+
+
+def _dead_token(path: Path) -> None:
+    """A stored token the check refuses, so `ensure()` reaches the login."""
+    path.write_text(json.dumps({"session_id": "old", "rf_session_id": "rf"}))
+
+
+def test_an_account_that_asks_for_a_code_with_none_configured_names_the_option(
+    tmp_path: Path, client: type[_Client]
+) -> None:
+    """Before this, the message sent the user to turn two-factor off. The option is the way."""
+    client.fail_with = EzvizAuthTokenExpired()
+    client.plain_login_error = EzvizAuthVerificationCode("MFA enabled on account.")
+    store = _mfa_store(tmp_path / "ezviz_token.json")
+    _dead_token(store.path)
+
+    with pytest.raises(MfaRequiredError, match="mfa_code"):
+        store.ensure()
+
+    assert client.login_codes == (None,)
+
+
+def test_a_configured_code_goes_straight_into_the_login(
+    tmp_path: Path, client: type[_Client]
+) -> None:
+    """A plain login first would make the cloud email a fresh code -- and a fresh code can
+    retire the one the user is holding. The code must be the first and only attempt."""
+    client.fail_with = EzvizAuthTokenExpired()
+    client.plain_login_error = EzvizAuthVerificationCode("MFA enabled on account.")
+    store = _mfa_store(tmp_path / "ezviz_token.json", mfa_code="123456")
+    _dead_token(store.path)
+
+    store.ensure()
+
+    assert client.login_codes == (123456,)
+    assert json.loads(store.path.read_text())["session_id"] == "from-login"
+
+
+def test_a_refused_code_names_the_option_and_the_way_out(
+    tmp_path: Path, client: type[_Client]
+) -> None:
+    client.fail_with = EzvizAuthTokenExpired()
+    client.code_login_error = PyEzvizError("The MFA code is invalid, please try again.")
+    store = _mfa_store(tmp_path / "ezviz_token.json", mfa_code="123456")
+    _dead_token(store.path)
+
+    with pytest.raises(MfaRequiredError, match="was refused.*Clear the"):
+        store.ensure()
+
+
+def test_a_code_that_is_not_the_number_from_the_email_is_named(
+    tmp_path: Path, client: type[_Client]
+) -> None:
+    client.fail_with = EzvizAuthTokenExpired()
+    store = _mfa_store(tmp_path / "ezviz_token.json", mfa_code="abc")
+    _dead_token(store.path)
+
+    with pytest.raises(MfaRequiredError, match="not the number"):
+        store.ensure()
+
+    assert client.logins == 0
+
+
+def test_a_leftover_code_is_sent_but_does_not_block_the_login(
+    tmp_path: Path, client: type[_Client]
+) -> None:
+    """The store cannot know whether the account asks for a code before logging in, so a
+    configured code always goes in. When the cloud accepts it anyway -- the option was
+    left over, the account never asked -- the login simply succeeds."""
+    client.fail_with = EzvizAuthTokenExpired()
+    store = _mfa_store(tmp_path / "ezviz_token.json", mfa_code="123456")
+    _dead_token(store.path)
+
+    store.ensure()
+
+    assert client.login_codes == (123456,)
+    assert json.loads(store.path.read_text())["session_id"] == "from-login"
