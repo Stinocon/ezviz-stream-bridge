@@ -1127,19 +1127,21 @@ class CloudSession:
             _LOGGER.warning(
                 "[FFmpeg] %sthe camera's HEVC parameter sets do not read (%d refused, first: %s), "
                 "and the stored media key did not make them read either: the key is likely "
-                "not this camera's. Re-fetch it (remove %s's entry and restart) or turn Video "
-                "Encryption off for this camera in the EZVIZ app",
+                "not this camera's -- the cloud's copy can be stale. Put the camera's "
+                "verification code (the add-on's verification_code option, printed on the "
+                "device) in and restart, or turn Video Encryption off for this camera in "
+                "the EZVIZ app",
                 self._label(),
                 inspector.rejected,
                 inspector.rejection,
-                "the media key file",
             )
             return
         _LOGGER.warning(
             "[FFmpeg] %sthe camera's HEVC parameter sets do not read (%d refused, first: %s), "
             "so FFmpeg cannot decode this stream and they are not cached. That is what a "
-            "camera with Video Encryption on sends: turn it off for this camera in the EZVIZ "
-            "app and open the stream again",
+            "camera with Video Encryption on sends: turn on the add-on's "
+            "decrypt_encrypted_video with the camera's verification_code, or turn Video "
+            "Encryption off for this camera in the EZVIZ app and open the stream again",
             self._label(),
             inspector.rejected,
             inspector.rejection,
