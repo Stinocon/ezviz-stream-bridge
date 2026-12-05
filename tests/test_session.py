@@ -2673,3 +2673,90 @@ def test_a_key_that_failed_the_prefix_trial_is_not_engaged_mid_stream(
     assert session._ps_decryptor is None, "a refused key must not be engaged later"
     # Served as it arrived: the ciphertext is what the consumer got.
     assert bytes(sink.data) == b"".join(body.body for body in bodies)
+
+
+def _overshadowed_ps_bodies() -> list[FakePacket]:
+    """The camera's real layout: each set its own PES, the IDR a PES of its own.
+
+    The IDR PES is far larger than the eight packets the prefix reads, exactly as
+    the camera's sixty-odd-kilobyte keyframe is against its own prefix: the start
+    code that would close the PPS sits in packets the prefix never reaches. Only
+    closing the last NAL at the end of the prefix reads the third set, and this
+    fixture is the regression for the key that was tried and refused on a stream
+    it had already decrypted.
+    """
+    def pes(payload: bytes) -> bytes:
+        return (
+            b"\x00\x00\x01\xe0"
+            + (len(payload) + 3).to_bytes(2, "big")
+            + b"\x80\x00\x00"
+            + payload
+        )
+
+    idr = START_CODE + b"\x26\x01" + b"\x66" * 900
+    stream = (
+        PS_PACK
+        + pes(_encrypted_nal(HEVC_VPS))
+        + pes(_encrypted_nal(HEVC_SPS))
+        + pes(_encrypted_nal(HEVC_PPS))
+        + pes(idr)
+    )
+    size = 24  # small enough that eight packets end deep inside the IDR's PES
+    return [
+        FakePacket(channel=VtmChannel.ENCRYPTED_STREAM, body=stream[i : i + size])
+        for i in range(0, len(stream), size)
+    ]
+
+
+def test_an_encrypted_ps_stream_whose_idr_pes_outlives_the_prefix_still_engages(
+    vtm, fake_ffmpeg
+) -> None:
+    """The trial closes the prefix's last NAL; a set is not refused for its delimiter.
+
+    The camera sends its IDR in a PES whose declared length exceeds the whole prefix,
+    which leaves the PPS waiting for a start code inside it. Without closing the
+    inspection at the end of the prefix, a correct key is tried and refused with a
+    stream that says nothing was found at all.
+    """
+    vtm(_overshadowed_ps_bodies(), silent_after=False)
+    session = CloudSession(
+        object(),
+        "BB1234567",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+        media_key=MEDIA_KEY,
+    )
+    sink = Sink()
+    thread, errors = run_in_thread(session, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert not thread.is_alive()
+    assert errors == []
+
+    def elementary(data: bytes) -> bytes:
+        """FFmpeg's own view: PES headers stripped, payloads joined in order.
+
+        A set this stream keeps its own PES is contiguous here and nowhere else --
+        its body continues past the next PES header, and the served PS carries
+        that header between its halves.
+        """
+        out = bytearray()
+        i = 0
+        while i + 6 <= len(data):
+            if data[i : i + 4] == PS_PACK:
+                i += len(PS_PACK)
+            elif data[i : i + 4] == b"\x00\x00\x01\xe0":
+                length = int.from_bytes(data[i + 4 : i + 6], "big") - 3
+                out += data[i + 9 : i + 9 + length]
+                i += 9 + length
+            else:
+                out += data[i : i + 1]
+                i += 1
+        return bytes(out)
+
+    # The clear parameter sets reached FFmpeg: the trial engaged on them.
+    es = elementary(sink.data)
+    assert HEVC_VPS in es
+    assert HEVC_SPS in es
+    assert HEVC_PPS in es
+    assert _media_cipher().encrypt(HEVC_VPS[2:18]) not in es

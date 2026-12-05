@@ -820,6 +820,10 @@ class CloudSession:
         current = None
         for body in packets:
             current = inspector.feed(body) or current
+        # The prefix ended, so its last NAL is closed here rather than left waiting
+        # for a delimiter the next packets carry: the sets a keyframe PES overshadows
+        # are complete in what the prefix already holds.
+        current = inspector.flush() or current
         if current is not None:
             self._remember_ps_parameter_sets(current)
             return _PayloadPlan("MPEG_PS", _MPEG_PS_DEMUXER, None, None, packets)
@@ -1066,7 +1070,12 @@ class CloudSession:
         for header_size in (_HEVC_NAL_HEADER_BYTES, 1):
             decrypted = decrypt_ps(data, self._media_key, nalu_header_size=header_size)
             trial = ProgramStreamInspector()
-            current = trial.feed(decrypted)
+            # The prefix is a bounded buffer, and its last NAL is still a NAL: the
+            # flush closes it. Without it a keyframe PES whose declared length
+            # outlives the prefix -- the camera's IDR runs to sixty-odd kilobytes --
+            # holds the delimiter of the set before it, and a correct key is tried
+            # and refused for a set the walk never finished reading.
+            current = trial.feed(decrypted) or trial.flush()
             if current is not None:
                 self._engage_ps_decryption(header_size)
                 self._remember_ps_parameter_sets(current)
