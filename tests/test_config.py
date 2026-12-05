@@ -11,6 +11,7 @@ from ezviz_stream_bridge.config import (
     DEFAULT_REGION,
     FIRST_PORT,
     BridgeConfig,
+    CameraConfigError,
     ConfigError,
     load_options,
 )
@@ -276,3 +277,27 @@ def test_a_camera_without_a_verification_code_defaults_to_empty() -> None:
     config = BridgeConfig.from_options(_options(cameras=[{"serial": "BB1234567"}]))
 
     assert config.cameras[0].verification_code == ""
+
+
+def test_a_null_port_is_the_default_by_position() -> None:
+    """Home Assistant writes an optional field left empty as null, not as absent.
+
+    The UI for `port: int?` submits None when the field is untouched, and the
+    default-by-position was only reachable through an absent key: a null used to
+    fail as "port None is not a number" on a field the user never typed in.
+    """
+    config = BridgeConfig.from_options(_options(cameras=[{"serial": "BB1234567", "port": None}]))
+
+    assert config.cameras[0].port == FIRST_PORT
+
+
+def test_camera_problems_are_their_own_error_type() -> None:
+    """The camera-list hint only runs for camera problems; nothing else pays a login."""
+    with pytest.raises(CameraConfigError):
+        BridgeConfig.from_options(_options(cameras=[]))
+    with pytest.raises(CameraConfigError):
+        BridgeConfig.from_options(_options(cameras=[{"serial": "!!", "port": FIRST_PORT}]))
+    # A non-camera problem is a plain ConfigError: no account listing is spent on it.
+    with pytest.raises(ConfigError) as caught:
+        BridgeConfig.from_options(_options(audio_window="not a number"))
+    assert not isinstance(caught.value, CameraConfigError)

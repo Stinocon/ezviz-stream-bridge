@@ -218,8 +218,10 @@ This project is the part that has to keep working for weeks unattended:
   a proxy kept failing every stream until the add-on was restarted by hand.
 - **The password never reaches a command line.** The login happens in-process and the proxies
   receive only a token file, so the credential stays out of the process table.
-- **Two-factor accounts are reported, not retried.** Nothing in a container can type a code in,
-  so it says so once with the workaround instead of failing forever.
+- **Two-factor accounts are answered, not retried.** A login that asks for a code says so and
+  stops; the `mfa_code` option carries the code EZVIZ emails, and anything the user alone can
+  fix — a missing code, a refused credential, a locked account — stops rather than burning
+  logins on a retry loop.
 
 ## Running it outside Home Assistant
 
@@ -242,7 +244,9 @@ ezviz-stream-bridge --options ./options.json --token-file ./ezviz_token.json
 }
 ```
 
-Three keys are optional and left out above, because their defaults live in the proxy:
+Keys a two-factor or encrypted-camera setup adds are left out above too: `mfa_code` (the
+verification code EZVIZ emails when a fresh login asks for one), `decrypt_encrypted_video`
+and `media_key_code`. Three more are optional because their defaults live in the proxy:
 `first_video_timeout` (seconds a session waits for the camera's first video packet, 25 by
 default, `0` waits indefinitely) and `timeout_cooldown` (seconds a new session is withheld after
 a camera timeout, 30 by default, `0` disables it). They are the proxy's `--first-video-timeout`
@@ -270,7 +274,8 @@ it the leading packets of any payload that is not MPEG-PS, and — for a session
 than one RTP payload type — the first bytes of each type's first media packet, up to six types.
 
 The stream's port also answers `GET /status` with a small JSON document (the camera's serial,
-how many consumers are connected, how many cloud sessions are open, uptime) — handy to check
+how many consumers are connected, how many cloud sessions are open, how many the proxy has
+opened, consecutive failed wake-ups, cooldown seconds remaining, uptime) — handy to check
 "is anything watching this camera", logged like any other connection. `/status` is a reserved
 path: `--path /status` is refused at start-up. The stream port is unauthenticated, so map it
 only on a trusted network.

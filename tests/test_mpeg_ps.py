@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from ezviz_stream_bridge.mpeg_ps import ProgramStreamInspector, make_prelude
+from ezviz_stream_bridge.mpeg_ps import ProgramStreamInspector, _next_system_start, make_prelude
 
 PACK = bytes.fromhex("000001ba2100010001c33367")
 # Real parameter sets, out of libx265 for a 160x90 picture: the inspector keeps only units that
@@ -260,3 +260,31 @@ def test_sets_whose_references_do_not_resolve_are_not_complete() -> None:
     sets = inspector.snapshot()
     assert sets is not None and sets.complete
     assert inspector.rejected == 0
+
+
+def test_a_private_stream_pes_is_bounded_by_its_length_not_scanned_inside() -> None:
+    """A look-alike video start code inside a private stream's payload raises no PES.
+
+    private_stream_1 carries a PES length like the audio range does; reading it as an
+    unknown start code and scanning inside let a `00 00 01 E0` in the private payload
+    raise a fake video PES, and the inspector walked its ciphertext as elementary
+    video. Bounded by its real length, the payload is none of the inspector's.
+    """
+    noise = b"\x71\x72" + b"\x00\x00\x01\xe0\x00\x19" + b"\x81\x82\x83" + b"\x99" * 20
+    private = b"\x00\x00\x01\xbd" + (len(noise) + 3).to_bytes(2, "big") + b"\x80\x00\x00" + noise
+
+    inspector = ProgramStreamInspector()
+    video = b"".join(START + u for u in (VPS, SPS, PPS))
+    sets = inspector.feed(PACK + private + PACK + _pes(video)) or inspector.flush()
+
+    assert sets is not None and sets.complete
+    assert inspector.rejected == 0
+
+
+def test_the_next_system_start_ends_a_packet_at_private_stream_too() -> None:
+    """An unbounded packet ends at private_stream_1: it is a system-layer packet."""
+    head = b"\x00\x00\x01\xe0\x00\x00\x80\x00\x00"
+    payload = b"\x01\x02"
+    after = b"\x00\x00\x01\xbd\x00\x05\x80\x00\x00"
+
+    assert _next_system_start(head + payload + after, len(head)) == len(head) + len(payload)

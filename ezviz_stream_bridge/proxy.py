@@ -357,6 +357,10 @@ def watch_peer(sock: socket.socket, stop: threading.Event, on_gone: Callable[[],
         # keeps this from becoming a spin.
 
 
+# Headers a consumer may carry that are its own credentials, never the bridge's to
+# publish: named at debug level, redacted whatever they contain.
+_SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
+
 # How a session's abort reason reads in the connection log.
 _REASONS = {
     "client gone": "client disconnected",
@@ -480,6 +484,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         if self.headers and _LOGGER.isEnabledFor(logging.DEBUG):
             for name, value in self.headers.items():
+                # A consumer may send credentials of its own -- a go2rtc source with a
+                # user:password URL puts one in Authorization -- and the log is the one
+                # place users are asked to paste. Those headers are named, not shown.
+                if name.lower() in _SENSITIVE_HEADERS:
+                    _LOGGER.debug("[HTTP] conn=%d header %s: <redacted>", conn_id, name)
+                    continue
                 _LOGGER.debug("[HTTP] conn=%d header %s: %s", conn_id, name, value)
 
         subscription: Subscription | None = None

@@ -20,6 +20,8 @@ import json
 import logging
 import os
 import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -50,13 +52,29 @@ def read_token_file(path: Path) -> dict[str, Any] | None:
     return None
 
 
-class MfaRequiredError(Exception):
+class UserActionRequiredError(Exception):
+    """A login failure that only the user can fix, so retrying cannot help.
+
+    The supervisor stops the add-on on it rather than backing off: a stopped add-on
+    shows as failed, which is the honest state and the only one that gets the user
+    to read the log. Retrying these spends logins -- which EZVIZ rate-limits, and a
+    refused password can lock the account on top.
+    """
+
+
+class MfaRequiredError(UserActionRequiredError):
     """The account asks for a verification code, and the configured one does not answer.
 
-    Raised as its own type because it is the one failure the user has to act on
-    rather than wait out: no code was configured, or the one that was is wrong or
-    expired. The remedy is different from every other login error, and retrying
-    cannot help, so the supervisor stops instead of backing off.
+    No code was configured, or the one that was is wrong or expired.
+    """
+
+
+class CredentialsRejectedError(UserActionRequiredError):
+    """The cloud refused the configured username or password, or the account is locked.
+
+    These do not become right by waiting: the options hold a wrong credential, or the
+    account has to be unlocked first. A retry loop would spend logins and can deepen
+    the lock, so the add-on stops and says what to fix.
     """
 
 
@@ -123,7 +141,14 @@ def session_rejected(err: BaseException) -> bool:
 class TokenStore:
     """Loads, validates and refreshes the EZVIZ session token."""
 
-    def __init__(
+    # A token check that succeeded seconds ago is still good: the check is one
+    # cloud call per proxy start, and a boot with several cameras ran one identical
+    # call per camera. The window is short enough that a session retired in the
+    # meantime is caught by the next cycle -- except when a proxy has just reported
+    # the session rejected, which is what `ensure(force=True)` is for.
+    CHECK_INTERVAL = 30.0
+
+    def __init__(  # noqa: PLR0913 - every one of these is injected by a test
         self,
         path: Path,
         *,
@@ -131,6 +156,7 @@ class TokenStore:
         password: str,
         region: str,
         mfa_code: str = "",
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._path = path
         self._username = username
@@ -142,6 +168,8 @@ class TokenStore:
         # stored token dies, and clearing the option after it worked keeps an old code
         # from being tried by a later login.
         self._mfa_code = mfa_code
+        self._now = monotonic
+        self._checked_at: float | None = None
         # One writer per process is the design (only the supervisor writes), but the lock
         # makes the unlink/open/replace sequence airtight even if that ever changes.
         self._write_lock = threading.Lock()
@@ -151,18 +179,35 @@ class TokenStore:
         """Where the token is stored."""
         return self._path
 
-    def ensure(self) -> None:
-        """Guarantee that `path` holds a token the cloud currently accepts."""
+    def ensure(self, *, force: bool = False) -> None:
+        """Guarantee that `path` holds a token the cloud currently accepts.
+
+        A check that succeeded within `CHECK_INTERVAL` is trusted: a second proxy
+        starting in the same boot would otherwise repeat one identical cloud call.
+        `force` skips that trust -- the one caller that needs it is the proxy that
+        just reported the session rejected, where the token the check would bless is
+        the very one the cloud has stopped accepting.
+        """
+        recently_checked = (
+            self._checked_at is not None
+            and self._now() - self._checked_at < self.CHECK_INTERVAL
+        )
+        if not force and recently_checked:
+            _LOGGER.debug("Stored EZVIZ token checked moments ago: trusting it.")
+            return
         stored = self._load()
         if stored is not None and self._works(stored):
+            self._checked_at = self._now()
             _LOGGER.debug("Stored EZVIZ token still works.")
             return
 
+        self._checked_at = None
         if stored is None:
             _LOGGER.info("No stored EZVIZ token: logging in.")
         else:
             _LOGGER.info("Stored EZVIZ token no longer works: logging in again.")
         self._login()
+        self._checked_at = self._now()
 
     def _load(self) -> dict[str, Any] | None:
         """Return the stored token, or None when there is nothing usable."""
@@ -196,6 +241,14 @@ class TokenStore:
         ones that came second would fail for a reason the file no longer shows.
         """
         client = EzvizClient(token=dict(token), url=self._region)
+        try:
+            return self._works_with_client(token, client)
+        finally:
+            # A requests session holds sockets to the cloud until the garbage
+            # collector gets to it, and a restart loop would pile them up.
+            client.close_session()
+
+    def _works_with_client(self, token: dict[str, Any], client: EzvizClient) -> bool:
         try:
             client.get_device_infos()
         except EzvizAuthTokenExpired:
@@ -246,6 +299,13 @@ class TokenStore:
     def _login(self) -> None:
         """Log in with the configured credentials and store the new token."""
         client = EzvizClient(self._username, self._password, self._region)
+        try:
+            self._login_with_client(client)
+        finally:
+            client.close_session()
+
+    def _login_with_client(self, client: EzvizClient) -> None:
+        """One login attempt with the client the caller built and will close."""
         # A configured code goes straight into the login. Trying a plain login first
         # and only then the code would make the cloud email a fresh code -- and a
         # fresh code can retire the one the user is holding.
@@ -253,10 +313,12 @@ class TokenStore:
         try:
             sms_code: int | None = int(code) if code else None
         except ValueError as err:
+            # The wrong value itself is not repeated back: it is authentication
+            # material, and the log is the one place users are asked to paste.
             raise MfaRequiredError(
-                f"mfa_code is not the number from EZVIZ's email ({code!r}): put the "
-                "code the account emailed you in the add-on's mfa_code option, or "
-                "clear the option if this account does not use two-factor."
+                "mfa_code is not the number from EZVIZ's email: put the code the "
+                "account emailed you in the add-on's mfa_code option, or clear the "
+                "option if this account does not use two-factor."
             ) from err
         try:
             if sms_code is None:
@@ -279,17 +341,31 @@ class TokenStore:
                     "has expired, or this account does not use two-factor. Clear the "
                     "option and restart to have EZVIZ email a fresh one."
                 ) from err
+            if "Incorrect Password" in str(err):
+                raise CredentialsRejectedError(
+                    "the EZVIZ cloud refused the configured password: fix it in the "
+                    "add-on's password option and restart."
+                ) from err
+            if "Incorrect Username" in str(err):
+                raise CredentialsRejectedError(
+                    "the EZVIZ cloud does not know the configured username: fix it "
+                    "in the add-on's username option and restart."
+                ) from err
+            if "The user is locked" in str(err):
+                raise CredentialsRejectedError(
+                    "the EZVIZ account is locked: unlock it with EZVIZ (the app or "
+                    "their support) before the add-on can log in again."
+                ) from err
             raise RuntimeError(f"EZVIZ login failed: {err}") from err
 
         self._write(client.export_token())
         if code:
             _LOGGER.info(
-                "Logged in to EZVIZ as %s with the verification code: clear the "
-                "mfa_code option now.",
-                self._username,
+                "Logged in to EZVIZ with the verification code: clear the mfa_code "
+                "option now."
             )
         else:
-            _LOGGER.info("Logged in to EZVIZ as %s.", self._username)
+            _LOGGER.info("Logged in to EZVIZ.")
 
     def _write(self, token: dict[str, Any]) -> None:
         """Write the token so a crash mid-write cannot leave a corrupt file."""

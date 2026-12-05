@@ -10,7 +10,13 @@ from typing import Any
 from pyezvizapi.client import EzvizClient
 
 from . import __version__
-from .config import DEFAULT_REGION, BridgeConfig, ConfigError, load_options
+from .config import (
+    DEFAULT_REGION,
+    BridgeConfig,
+    CameraConfigError,
+    ConfigError,
+    load_options,
+)
 from .devices import list_account_cameras
 from .log import configure_logging
 from .supervisor import Supervisor
@@ -65,12 +71,18 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         config = BridgeConfig.from_options(options)
-    except ConfigError as err:
+    except CameraConfigError as err:
         _LOGGER.error("Configuration problem: %s", err)
         # The serial is the one field a user cannot make up, and it is the usual reason
         # to land here. If the credentials are usable, listing the account's cameras
-        # answers "which serial?" without sending anyone to hunt a label.
+        # answers "which serial?" without sending anyone to hunt a label. Any other
+        # configuration mistake is fixed without the account's help, and a login here
+        # would spend one of the logins EZVIZ rate-limits -- and email the owner a
+        # verification code on a two-factor account.
         _log_available_cameras(options, args.token_file)
+        return 1
+    except ConfigError as err:
+        _LOGGER.error("Configuration problem: %s", err)
         return 1
 
     configure_logging(config.log_level)
@@ -97,7 +109,10 @@ def _log_available_cameras(options: dict[str, Any], token_file: Path) -> None:
         client = _client_for_listing(options, token_file)
         if client is None:
             return
-        cameras = list_account_cameras(client)
+        try:
+            cameras = list_account_cameras(client)
+        finally:
+            client.close_session()
     except Exception as err:  # noqa: BLE001 - a hint must never crash the error path
         _LOGGER.debug("Could not list account cameras for the hint: %s", err)
         return

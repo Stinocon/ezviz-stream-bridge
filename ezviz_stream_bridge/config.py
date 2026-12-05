@@ -33,6 +33,17 @@ class ConfigError(Exception):
     """The add-on options cannot be turned into a usable configuration."""
 
 
+class CameraConfigError(ConfigError):
+    """A configuration problem that is about which cameras are listed.
+
+    Raised as its own type because the start-up hint -- the account's camera list,
+    logged to answer "which serial?" -- only helps here. Any other problem, a typo in
+    a duration or an unreadable options file, is fixed without the account's help,
+    and running a real login for it would spend one of the logins EZVIZ rate-limits,
+    and email the owner a verification code on a two-factor account.
+    """
+
+
 @dataclass(frozen=True)
 class CameraConfig:
     """One camera to serve, and the port its MPEG-TS stream is served on."""
@@ -94,10 +105,20 @@ class BridgeConfig:
             )
 
         region = str(options.get("region") or "").strip() or DEFAULT_REGION
+        if not region.endswith(".ezvizlife.com"):
+            # A typo here fails later as a login error nobody can place, which is
+            # exactly how a wrong password reads. Not fatal: a custom region that
+            # really exists is nobody's business to forbid.
+            _LOGGER.warning(
+                "region %r does not look like an EZVIZ API host (expected something "
+                "like apiieu.ezvizlife.com, apius, apiisgp): a login against it may "
+                "fail for a reason that reads as wrong credentials.",
+                region,
+            )
 
         raw_cameras = options.get("cameras")
         if not isinstance(raw_cameras, list) or not raw_cameras:
-            raise ConfigError(
+            raise CameraConfigError(
                 "at least one camera is required. Add one under `cameras` with its "
                 "serial, which is printed on the device label and shown in the EZVIZ app."
             )
@@ -106,11 +127,11 @@ class BridgeConfig:
 
         serials = [camera.serial for camera in cameras]
         if len(set(serials)) != len(serials):
-            raise ConfigError(f"the same serial is listed more than once: {serials}")
+            raise CameraConfigError(f"the same serial is listed more than once: {serials}")
 
         ports = [camera.port for camera in cameras]
         if len(set(ports)) != len(ports):
-            raise ConfigError(
+            raise CameraConfigError(
                 f"two cameras are configured on the same port: {ports}. Each camera "
                 "needs its own, because each one is served by its own process."
             )
@@ -194,29 +215,35 @@ class BridgeConfig:
     def _camera(entry: Any, index: int) -> CameraConfig:
         """Validate one entry of the `cameras` list."""
         if not isinstance(entry, dict):
-            raise ConfigError(f"camera #{index + 1} is not a mapping: {entry!r}")
+            raise CameraConfigError(f"camera #{index + 1} is not a mapping: {entry!r}")
 
         serial = str(entry.get("serial") or "").strip().upper()
         if not serial:
-            raise ConfigError(f"camera #{index + 1} has no serial.")
+            raise CameraConfigError(f"camera #{index + 1} has no serial.")
 
         # Serials are uppercase letters and digits. Rejecting the rest here catches the
         # common mistake of pasting the verification code (or a whole URL) into the
         # field, which would otherwise surface as an opaque cloud error per camera.
         if not serial.isalnum():
-            raise ConfigError(
+            raise CameraConfigError(
                 f"{serial!r} does not look like a serial: expected letters and digits "
                 "only. The serial is on the device label, not the 6-letter verification code."
             )
 
-        raw_port = entry.get("port", FIRST_PORT + index)
+        # None is how the Home Assistant UI writes an optional field left empty,
+        # and the default-by-position is what an absent port means.
+        raw_port = entry.get("port")
+        if raw_port is None:
+            raw_port = FIRST_PORT + index
         try:
             port = int(raw_port)
         except (TypeError, ValueError) as err:
-            raise ConfigError(f"camera {serial}: port {raw_port!r} is not a number.") from err
+            raise CameraConfigError(
+                f"camera {serial}: port {raw_port!r} is not a number."
+            ) from err
 
         if not FIRST_PORT <= port <= LAST_PORT:
-            raise ConfigError(
+            raise CameraConfigError(
                 f"camera {serial}: port {port} is outside {FIRST_PORT}-{LAST_PORT}. "
                 "Home Assistant only routes the ports the add-on declares, so a port "
                 "outside that range would serve a stream nothing could reach."

@@ -77,8 +77,8 @@ class _FakeTokens:
 
     path = Path("ezviz_token.json")
 
-    def ensure(self) -> None:
-        return None
+    def ensure(self, *, force: bool = False) -> None:
+        self.last_force = force
 
 
 class _FakeProcess:
@@ -213,9 +213,12 @@ def test_the_restart_after_an_expired_session_goes_through_the_token_check(
 ) -> None:
     checks = []
 
+    forced = []
+
     class Tokens(_FakeTokens):
-        def ensure(self) -> None:
+        def ensure(self, *, force: bool = False) -> None:
             checks.append(1)
+            forced.append(force)
 
     monkeypatch.setattr(supervisor_module.subprocess, "Popen", lambda command: _FakeProcess())
     options = {
@@ -231,6 +234,7 @@ def test_the_restart_after_an_expired_session_goes_through_the_token_check(
     supervisor._reconcile()
 
     assert checks == [1]
+    assert forced == [True]  # a session the cloud refused is not covered by a recent check
     assert proxy.running
 
 

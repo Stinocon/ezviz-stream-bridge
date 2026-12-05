@@ -167,7 +167,7 @@ class ProgramStreamInspector:
             if code == 0xB9:  # program_end_code
                 del self._pending[:4]
                 continue
-            if code in (0xBB, 0xBC, 0xBE, 0xBF) or 0xC0 <= code <= 0xFF:
+            if code in (0xBB, 0xBC, 0xBD, 0xBE, 0xBF) or 0xC0 <= code <= 0xFF:
                 if len(self._pending) < 6:
                     return
                 length = int.from_bytes(self._pending[4:6], "big")
@@ -292,6 +292,6 @@ def _next_system_start(data: bytes | bytearray, offset: int) -> int:  # noqa: PL
         if position < 0 or position + 3 >= len(data):
             return -1
         code = data[position + 3]
-        if code in (0xB9, 0xBA, 0xBB, 0xBC, 0xBE, 0xBF) or code >= 0xC0:
+        if code in (0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF) or code >= 0xC0:
             return position
         position += 3

@@ -47,6 +47,7 @@ SLICE_LONG = b"\x26\x01\x80" + b"\x55" * (PREFIX * 3 // 2)
 SLICE_ALIGNED = b"\x26\x01\x80" + b"\x66" * 4079
 
 PACK = bytes.fromhex("000001ba2100010001c33367")
+DELIM = b"\x00\x00\x01"  # Annex-B three-byte start code
 
 
 def _encrypt_body(body: bytes) -> bytes:
@@ -407,23 +408,32 @@ def test_a_feed_boundary_inside_the_start_codes_zeros_never_reaches_the_cipher(
 
 
 @pytest.mark.parametrize("tail_len", [14, 15])
-def test_the_stream_ending_inside_a_start_code_leaves_the_clear_tail_clear(
+def test_a_held_run_that_completes_a_block_is_body_zeros_included(
     tail_len: int,
 ) -> None:
-    """A held run of clear bytes plus delimiter zeros is not a block to decrypt.
+    """The flush decrypts a held block, and the zeros at its end go with it.
 
-    The flush may decrypt a whole block the stream stopped before the walk could
-    reach -- but only one the camera could have encrypted. A NAL that ends in clear
-    bytes and a start code the stream never finished is not that, and decrypting it
-    would turn a readable tail into garbage.
+    Held bytes that complete a block end in one of two truths the wire cannot tell
+    apart: a body whose last ciphertext happens to end in zero, or a clear sub-block
+    tail followed by the first zeros of a start code that never finished arriving.
+    The block grid is the tie-breaker the walk already uses at every NAL end, and it
+    says those bytes are body -- the set whose final block ends in zero is the shape
+    a prefix actually ends on, and leaving it encrypted would read as a wrong key's
+    ciphertext. The clear tail is the price, and a camera's parameter sets never sit
+    in it: a body shorter than a block holds with fewer than sixteen bytes and never
+    completes one.
     """
     unit = b"\x26\x01" + bytes((0x80,)) + b"\x55" * (tail_len - 1)
     stream = START + unit + b"\x00\x00"  # the code's first zeros, then the stream ends
+    body_and_zeros = unit[2:] + b"\x00\x00"
+    whole = len(body_and_zeros) // BLOCK * BLOCK
 
     decryptor = NalBodyDecryptor(KEY, nalu_header_size=2)
     out = decryptor.feed(stream) + decryptor.flush()
 
-    assert out == stream
+    assert out == START + unit[:2] + AES.new(KEY16, AES.MODE_ECB).decrypt(
+        body_and_zeros[:whole]
+    ) + body_and_zeros[whole:]
 
 
 def _unbounded_audio(payload: bytes) -> bytes:
@@ -482,3 +492,98 @@ def test_a_video_pes_whose_payload_opens_with_noise_is_not_fed_to_the_decryptor(
 
     # The fake passes through as it arrived, and every real set still decrypts.
     assert _elementary(decrypted) == fake[9:] + b"".join(START + unit for unit in units)
+
+# -- a payload that continues a NAL the state machine is already inside --------------------------
+
+
+def _two_pes_ps(cut: int, units: list[bytes]) -> tuple[bytes, bytes]:
+    """The units' annexb split at `cut` across two video PES packets, clear and encrypted.
+
+    Three-byte delimiters, so the split never lands on the four-byte tie the walk
+    resolves with the block grid: this test is about the gate, and the tie has its
+    own.
+    """
+    clear = b"".join(DELIM + unit for unit in units)
+    encrypted = b"".join(DELIM + unit[:2] + _encrypt_body(unit[2:]) for unit in units)
+    ps_clear = PACK + _pes(clear[:cut]) + PACK + _pes(clear[cut:])
+    ps_encrypted = PACK + _pes(encrypted[:cut]) + PACK + _pes(encrypted[cut:])
+    return ps_clear, ps_encrypted
+
+
+@pytest.mark.parametrize(
+    "cut_offset,bytes_that_move",
+    [
+        (3, 0),  # A: the payload ends exactly at the delimiter's end
+        (4, 0),  # B: the payload ends inside the two-byte NAL header
+        (2, 5),  # D: the payload ends inside the delimiter's zeros
+    ],
+)
+def test_a_pes_boundary_inside_a_nals_opening_does_not_cost_the_nal_its_head(
+    cut_offset: int, bytes_that_move: int
+) -> None:
+    """A payload that continues a NAL the walk is committed to is the decryptor's.
+
+    The gate used to read "a NAL in flight" as `_in_nal` alone, so a payload boundary
+    that landed between a start code and the body it introduces -- in the delimiter's
+    zeros, inside the two-byte header, or exactly at the delimiter's end -- left the
+    state machine waiting and the payload that continued it was passed through as
+    ciphertext. A camera whose PES boundaries cut there served one corrupted NAL per
+    boundary, and the trial refused a correct key when the boundary cut a set.
+    """
+    units = [VPS, SPS, PPS]
+    cut = len(DELIM) + len(VPS) + cut_offset
+    ps_clear, ps_encrypted = _two_pes_ps(cut, units)
+
+    out = decrypt_ps(ps_encrypted, KEY)
+
+    assert out == ps_clear if bytes_that_move == 0 else (
+        PACK
+        + _pes(b"".join(DELIM + unit for unit in units)[: cut - bytes_that_move])
+        + PACK
+        + _pes(b"".join(DELIM + unit for unit in units)[cut - bytes_that_move :])
+    )
+
+
+def test_a_whole_final_block_that_ends_in_zero_is_decrypted_at_flush() -> None:
+    """The once-per-few-hundred case: a body whose last ciphertext block ends in zero.
+
+    Mid-stream those zeros are held back as a start code that may still grow; at the
+    end of the buffer nothing follows, and the block grid says they are body. Leaving
+    them encrypted served the tail of a set as ciphertext a correct key had written.
+    """
+    body = b"\x80" + b"\x55" * 30 + b"\x00\x00"  # 33 bytes: two blocks, then a clear zero
+    unit = b"\x26\x01" + _encrypt_body(body)
+
+    assert (
+        decrypt_annexb(START + unit, KEY, nalu_header_size=2)
+        == START + b"\x26\x01" + body
+    )
+
+
+# -- private_stream_1 is a packet with a length, not bytes to scan --------------------------------
+
+
+def _private_pes(payload: bytes) -> bytes:
+    return (
+        b"\x00\x00\x01\xbd"
+        + (len(payload) + 3).to_bytes(2, "big")
+        + b"\x80\x00\x00"
+        + payload
+    )
+
+
+def test_a_private_stream_pes_is_bounded_by_its_length_not_scanned_inside() -> None:
+    """A look-alike video start code inside a private stream's payload is not a PES.
+
+    private_stream_1 carries a PES length like the audio range does; the walker used
+    to treat it as an unknown start code and keep scanning, so a `00 00 01 E0` inside
+    the private payload raised a fake video PES whose length reached into whatever
+    followed. Bounded by its real length, the payload passes through untouched.
+    """
+    noise = b"\x71\x72" + b"\x00\x00\x01\xe0\x00\x19" + b"\x81\x82\x83" + b"\x99" * 20
+    units = [VPS, SPS, PPS]
+    video = b"".join(START + unit for unit in units)
+    ps_clear = PACK + _private_pes(noise) + PACK + _pes(video)
+    ps_encrypted = PACK + _private_pes(noise) + PACK + _pes(_annexb(units, 2))
+
+    assert decrypt_ps(ps_encrypted, KEY) == ps_clear

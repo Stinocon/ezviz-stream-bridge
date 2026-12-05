@@ -24,8 +24,10 @@ from pyezvizapi.exceptions import (
 from ezviz_stream_bridge import token as token_module
 from ezviz_stream_bridge.token import (
     _UNAUTHENTICATED_STATUS,
+    CredentialsRejectedError,
     MfaRequiredError,
     TokenStore,
+    UserActionRequiredError,
     _http_status,
     session_rejected,
 )
@@ -181,6 +183,7 @@ class _Client:
     # test can prove the code went straight in rather than through a refused plain login.
     plain_login_error: BaseException | None = None
     code_login_error: BaseException | None = None
+    sessions_closed = 0
 
     def __init__(self, *args: object, token: dict | None = None, url: str = "") -> None:
         self._token = dict(token or {})
@@ -199,6 +202,9 @@ class _Client:
         if error is not None:
             raise error
         self._token = {"session_id": "from-login", "rf_session_id": "rf"}
+
+    def close_session(self) -> None:
+        type(self).sessions_closed += 1
 
     def export_token(self) -> dict:
         return dict(self._token)
@@ -228,6 +234,8 @@ def test_a_session_renewed_during_the_check_is_written_back(
 
     assert json.loads(store.path.read_text())["session_id"] == "renewed"
     assert client.logins == 0
+    # The check built a client for its one cloud call; its session does not linger.
+    assert client.sessions_closed == 1
 
 
 def test_a_session_that_still_works_is_left_as_it_is(
@@ -397,3 +405,94 @@ def test_a_leftover_code_is_sent_but_does_not_block_the_login(
 
     assert client.login_codes == (123456,)
     assert json.loads(store.path.read_text())["session_id"] == "from-login"
+
+
+@pytest.mark.parametrize(
+    ("refusal", "match"),
+    [
+        (PyEzvizError("Incorrect Password."), "refused the configured password"),
+        (PyEzvizError("Incorrect Username."), "does not know the configured username"),
+        (PyEzvizError("The user is locked."), "locked"),
+    ],
+)
+def test_a_refused_credential_stops_the_addon_instead_of_retrying(
+    tmp_path: Path, client: type[_Client], refusal: PyEzvizError, match: str
+) -> None:
+    """A wrong password or a locked account does not become right by waiting.
+
+    The retry loop used to spend one login per backoff step on it -- the very
+    rate-limiting the token store warns about, and a path that can deepen an
+    account lock. These stop the add-on, like a missing verification code does.
+    """
+    client.fail_with = EzvizAuthTokenExpired()
+    client.plain_login_error = refusal
+    store = _mfa_store(tmp_path / "ezviz_token.json")
+    _dead_token(store.path)
+
+    with pytest.raises(CredentialsRejectedError, match=match) as caught:
+        store.ensure()
+
+    # The supervisor stops on the shared base, not on each subtype by name.
+    assert isinstance(caught.value, UserActionRequiredError)
+    assert client.logins == 1
+
+
+def test_a_check_that_just_succeeded_covers_the_next_proxy_start(
+    tmp_path: Path, client: type[_Client]
+) -> None:
+    """Several cameras start in one pass; the token check is one cloud call, not N.
+
+    A check that succeeded seconds ago is still good, and the boot of an N-camera
+    add-on used to run the same check once per camera.
+    """
+
+    class Clock:
+        def __init__(self) -> None:
+            self.now = 0.0
+
+        def __call__(self) -> float:
+            return self.now
+
+    clock = Clock()
+    store = TokenStore(
+        tmp_path / "ezviz_token.json",
+        username="user@example.com",
+        password="secret",  # noqa: S106 - a test credential
+        region="apiieu",
+        monotonic=clock,
+    )
+    client.fail_with = EzvizAuthTokenExpired()
+    _dead_token(store.path)
+
+    store.ensure()
+    assert client.logins == 1  # the dead token cost one check and one login
+    assert client.sessions_closed == 2
+
+    client.fail_with = None  # the token the login wrote now works
+    store.ensure()
+    store.ensure()
+
+    # Both starts were covered by the check the login ended on: no further calls.
+    assert client.logins == 1
+    assert client.sessions_closed == 2
+
+    clock.now = store.CHECK_INTERVAL + 1.0
+    store.ensure()
+
+    # Past the window the check runs again -- and this time it works, so no login.
+    assert client.sessions_closed == 3
+    assert client.logins == 1
+
+
+def test_a_session_the_cloud_refused_is_never_covered_by_a_recent_check(
+    tmp_path: Path, client: type[_Client]
+) -> None:
+    """`force` is the exit code's follow-up: the refused session is re-checked at once."""
+    store = _mfa_store(tmp_path / "ezviz_token.json")
+    _dead_token(store.path)
+    store.ensure()
+
+    store.ensure(force=True)
+
+    # Two checks despite the second starting moments after the first.
+    assert client.sessions_closed == 2

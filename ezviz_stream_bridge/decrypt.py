@@ -48,10 +48,6 @@ _PES_PACKET_LENGTH_MAX = 0xFFFF
 _MAX_PENDING = 2 * 1024 * 1024
 
 
-def _cipher(key: bytes) -> AES:
-    return AES.new(key, AES.MODE_ECB)
-
-
 def _opens_with_start_code(payload: bytes) -> bool:
     """Whether `payload` begins with an Annex-B start code: two or more zeros then 1.
 
@@ -89,7 +85,7 @@ class NalBodyDecryptor:
     def __init__(self, key: str, *, nalu_header_size: int) -> None:
         if nalu_header_size not in (1, 2):
             raise ValueError(f"unsupported NAL header size: {nalu_header_size!r}")
-        self._key = media_aes_key(key)
+        self._aes = AES.new(media_aes_key(key), AES.MODE_ECB)
         self._header_size = nalu_header_size
         self._start_code = b"\x00\x00\x01"
         self._decrypted = 0  # body bytes of the current NAL already handled
@@ -161,7 +157,7 @@ class NalBodyDecryptor:
             blocks = decrypt_end // _AES_BLOCK
             if blocks:
                 whole = blocks * _AES_BLOCK
-                out += _cipher(self._key).decrypt(work[:whole])
+                out += self._aes.decrypt(work[:whole])
                 self._decrypted += whole
                 work = work[whole:]
                 continue
@@ -192,18 +188,10 @@ class NalBodyDecryptor:
         self._held = work[len(work) - keep :] if keep else b""
         out += work[: len(work) - keep]
 
-    def _tail_risk(self, work: bytes) -> int:
-        """How many of `work`'s last bytes the emit side must hold back.
-
-        Capped at the short of a start code: the bytes an emission would regret losing
-        are few, and the held remainder rides to the next feed either way.
-        """
-        return min(self._trailing_zeros(work), len(self._start_code) - 1)
-
     def _trailing_zeros(self, work: bytes) -> int:
         """How many zeros `work` ends with -- the decrypt side's held-back margin.
 
-        Uncapped, unlike `_tail_risk`: a start code opens with as many zeros as it
+        Uncapped: a start code opens with as many zeros as it
         likes, and on the cipher's side of the walk every one of them is a byte that
         may not be fed to the block grid -- a delimiter zero inside a block comes out
         of the cipher as garbage, and the camera encrypted none of it.
@@ -244,12 +232,21 @@ class NalBodyDecryptor:
         """Whether a video PES payload is this decryptor's to decrypt.
 
         A real video payload either opens with an Annex-B start code or continues a
-        NAL already in flight; anything else is bytes the camera did not frame this
-        way -- the payload of a fake PES header that a start-code look-alike inside
-        audio noise raised -- and feeding it would decrypt bytes at an alignment the
-        camera never used, corrupting whatever real NAL they happened to overlap.
+        NAL already in flight -- and a NAL in flight is three states, not one: a body
+        the walk is inside, a header it is still swallowing, and the zeros of a start
+        code the last payload ended inside. A payload that arrives in any of those
+        states continues a NAL the decryptor has already committed to, and refusing
+        it would serve that NAL's head as the ciphertext it arrived as. Anything else
+        is bytes the camera did not frame this way -- the payload of a fake PES
+        header that a start-code look-alike inside audio noise raised -- and feeding
+        it would decrypt bytes at an alignment the camera never used.
         """
-        return self._in_nal or _opens_with_start_code(payload)
+        return (
+            self._in_nal
+            or self._header_left > 0
+            or bool(self._held)
+            or _opens_with_start_code(payload)
+        )
 
     def flush(self) -> bytes:
         """Whatever a feed held back, ended the way the stream did.
@@ -259,20 +256,19 @@ class NalBodyDecryptor:
         already are, or the last ciphertext of a stream that stopped mid-block,
         which nobody is left to watch. A whole block still inside the prefix is
         ciphertext the stream simply stopped before the walk could reach, and it
-        leaves decrypted.
+        leaves decrypted -- zeros at its end included, which mid-stream would be
+        held back as a start code that may still grow, but nothing follows a flush:
+        a block the camera wrote is body by the same grid tie-breaker the walk uses
+        at every NAL end, and a set whose last block happens to end in zero is
+        otherwise read as a wrong key's ciphertext once per few hundred.
         """
         held, self._held = self._held, b""
         if self._in_nal and held:
             budget = _NAL_ENCRYPTED_PREFIX - self._decrypted
-            # The zeros at the tail may be a start code the stream ended inside, and
-            # they are never the camera's ciphertext; a block that ends in them is
-            # left raw rather than guessed at -- a stream that stops there stops
-            # mid-NAL, and nobody reads the tail it never completed.
-            decryptable = len(held) - self._tail_risk(held)
-            blocks = min(decryptable, max(budget, 0)) // _AES_BLOCK
+            blocks = min(len(held), max(budget, 0)) // _AES_BLOCK
             if blocks:
                 whole = blocks * _AES_BLOCK
-                held = _cipher(self._key).decrypt(held[:whole]) + held[whole:]
+                held = self._aes.decrypt(held[:whole]) + held[whole:]
         self._in_nal = False
         self._decrypted = 0
         self._header_left = 0
@@ -384,7 +380,7 @@ class PsVideoDecryptor:
             if code == 0xB9:  # program_end_code
                 self._cursor = start + 4
                 continue
-            if code in (0xBB, 0xBC, 0xBE, 0xBF) or 0xC0 <= code <= 0xFF:
+            if code in (0xBB, 0xBC, 0xBD, 0xBE, 0xBF) or 0xC0 <= code <= 0xFF:
                 if len(view) < start + 6:
                     return
                 length = int.from_bytes(view[start + 4 : start + 6], "big")

@@ -1,4 +1,4 @@
-"""Runs one `pyezvizapi stream proxy` per camera and keeps them up.
+"""Runs one instrumented proxy per camera and keeps them up.
 
 Each proxy is a long-lived HTTP server, so under normal operation it never exits.
 Every exit is therefore treated as a failure and retried with a growing delay --
@@ -25,7 +25,12 @@ from pyezvizapi.client import EzvizClient
 
 from .config import BridgeConfig, CameraConfig
 from .media_key import MediaKeyStore
-from .token import SESSION_REJECTED_EXIT, MfaRequiredError, TokenStore, read_token_file
+from .token import (
+    SESSION_REJECTED_EXIT,
+    TokenStore,
+    UserActionRequiredError,
+    read_token_file,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -71,6 +76,10 @@ class _Proxy:
     failures: int = 0
     next_attempt_at: float = 0.0
     logged_wait: bool = field(default=False, repr=False)
+    # Set when the proxy's exit said the cloud stopped accepting the session: the
+    # next start's token check may not lean on a recent one, which would bless the
+    # very session the cloud just refused.
+    needs_login: bool = field(default=False, repr=False)
 
     @property
     def running(self) -> bool:
@@ -211,10 +220,13 @@ class Supervisor:
         if code == SESSION_REJECTED_EXIT:
             # Not a crash: the proxy found the session expired and stepped aside, because the
             # login it needs is one only this process can do. The next start goes through
-            # `ensure()`, which renews the token or logs in again before the proxy is back.
+            # `ensure()`, which renews the token or logs in again before the proxy is back --
+            # forced, because a check that succeeded moments ago is exactly the one that
+            # would bless the session the cloud has just refused.
             # The accounting stays the same as for any other exit, and that is deliberate: a
             # proxy that keeps coming back with this code straight after a fresh login is the
             # one case where hurrying would spend logins, and EZVIZ rate-limits them.
+            proxy.needs_login = True
             _LOGGER.warning(
                 "Camera %s: the EZVIZ cloud no longer accepts the session (after %.0fs). "
                 "Renewing it and restarting the proxy in %.0fs.",
@@ -257,16 +269,21 @@ class Supervisor:
             )
             return
         client = EzvizClient(token=dict(token), url=self._config.region)
-        self._media_keys.ensure(client, serial, code=self._config.media_key_code or None)
+        try:
+            self._media_keys.ensure(client, serial, code=self._config.media_key_code or None)
+        finally:
+            client.close_session()
 
     def _start(self, proxy: _Proxy) -> None:
         """Refresh the token if needed, then start this camera's proxy."""
         try:
-            self._tokens.ensure()
-        except MfaRequiredError as err:
-            # Retrying cannot help: nothing in here can supply a verification code.
-            # Stopping makes the add-on show as failed, which is the honest state and
-            # the only one that gets the user to read the log.
+            self._tokens.ensure(force=proxy.needs_login)
+            proxy.needs_login = False
+        except UserActionRequiredError as err:
+            # Retrying cannot help: a missing verification code, a refused
+            # credential or a locked account are all the user's to fix. Stopping
+            # makes the add-on show as failed, which is the honest state and the
+            # only one that gets the user to read the log.
             _LOGGER.error("%s", err)
             self._fatal = True
             self._stopping = True

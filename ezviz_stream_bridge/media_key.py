@@ -108,6 +108,9 @@ class MediaKeyStore:
         """
         with self._lock:
             keys = _read_json(self._path)
+            if keys.get(serial) == code:
+                # Every proxy start calls this; an unchanged code is not a write.
+                return code
             keys[serial] = code
             try:
                 _write_json_owner_only(self._path, keys)
