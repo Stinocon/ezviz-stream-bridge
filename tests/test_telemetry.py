@@ -14,7 +14,13 @@ import pytest
 from pyezvizapi.constants import DeviceSwitchType
 from pyezvizapi.exceptions import EzvizAuthTokenExpired
 
-from ezviz_stream_bridge.telemetry import Telemetry, _push_connected, parse_command_topic
+from ezviz_stream_bridge.telemetry import (
+    PUSH_DOWN_EXIT_AFTER,
+    Telemetry,
+    _push_connected,
+    _push_health,
+    parse_command_topic,
+)
 from ezviz_stream_bridge.telemetry_model import Published
 
 
@@ -342,3 +348,35 @@ def test_push_health_check_reads_the_underlying_paho_client() -> None:
     assert _push_connected(_Dead()) is False
     assert _push_connected(_NotBuilt()) is False
     assert _push_connected(object()) is False
+
+
+def test_push_health_tolerates_the_servers_60s_cut() -> None:
+    """The EZVIZ push server closes the connection about every keepalive (60 s) and
+    paho reconnects on its own; the official integration ran on that rhythm for
+    years. A health check that exits on the first `is_connected() == False`
+    restarts the process every minute and, worse, every exit unregisters the
+    push on the way out. The decision is therefore: a drop starts a clock, and
+    only a drop that STAYS down past the grace window is a death."""
+    # Healthy: no clock, no exit.
+    assert _push_health(connected=True, down_since=None, now=1000.0) == (None, False)
+    assert _push_health(connected=True, down_since=900.0, now=1000.0) == (None, False)
+
+    # First sight of a drop: the clock starts, but no exit -- the reconnect is
+    # usually a second away.
+    assert _push_health(connected=False, down_since=None, now=1000.0) == (1000.0, False)
+
+    # Still down inside the window: the clock keeps running, no exit.
+    down_since, exit_now = _push_health(connected=False, down_since=1000.0, now=1000.0 + 119.0)
+    assert down_since == 1000.0
+    assert exit_now is False
+
+    # Down past the window: exit, so the supervisor restarts a process whose
+    # registration or socket is genuinely gone (the library's own stop() on a
+    # malformed payload never reconnects).
+    _, exit_now = _push_health(
+        connected=False, down_since=1000.0, now=1000.0 + PUSH_DOWN_EXIT_AFTER
+    )
+    assert exit_now is True
+
+    # A reconnect inside the window resets the clock.
+    assert _push_health(connected=True, down_since=1000.0, now=1000.0 + 30.0) == (None, False)

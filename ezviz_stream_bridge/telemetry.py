@@ -78,6 +78,15 @@ TICK_SECONDS = 1.0
 # this window only the first push asks.
 PUSH_POLL_DEBOUNCE = 10.0
 
+# The EZVIZ push server closes the connection about every keepalive (60 s) and
+# paho reconnects on its own; the official integration ran for years on that
+# rhythm. A health check that exits on the first drop would restart the process
+# every minute -- and every exit unregisters the push on the way out. A
+# connection that stays down this long is genuinely dead (the library's own
+# stop() on a malformed payload never reconnects), and that is the only case
+# worth a restart for.
+PUSH_DOWN_EXIT_AFTER = 120.0
+
 # The command topic shape: ezviz/<serial>/<entity>/set -- four segments, the first
 # and last fixed. A named length instead of a bare 4, so the shape reads as a shape.
 _COMMAND_SEGMENTS = 4
@@ -377,8 +386,22 @@ def main(argv: list[str] | None = None) -> int:
         args.poll_interval,
     )
 
+    return _run_until_stopped(telemetry, broker, push)
+
+
+def _run_until_stopped(
+    telemetry: Telemetry, broker: mqtt.Client, push: Any
+) -> int:
+    """The main loop: one pass a second, stopped by a signal or a real failure.
+
+    The push connection gets a grace window because the server cuts it about
+    every keepalive and paho reconnects on its own -- the official integration
+    ran for years on that rhythm. The local broker reconnects by itself too, so
+    a gap there costs only the publishes of that second and a warning.
+    """
     stopping = False
     broker_warned = False
+    push_down_since: float | None = None
 
     def _on_signal(signum: int, _frame: Any) -> None:
         nonlocal stopping
@@ -389,17 +412,25 @@ def main(argv: list[str] | None = None) -> int:
 
     exit_code = 0
     while not stopping:
-        # The push connection is the feature's whole point, and pyezvizapi stops
-        # it -- silently, from here -- on a payload it cannot decode, with
-        # nothing reconnecting it. The only honest response is to leave, loudly:
-        # the supervisor restarts the process, which registers the push again.
-        if not _push_connected(push):
-            _LOGGER.error("The EZVIZ push connection is down: restarting the telemetry.")
+        # A drop that STAYS down is a death (the library's own stop() on a
+        # payload it cannot decode never reconnects), and then the supervisor
+        # restarts the process, which registers the push again.
+        was_down = push_down_since is not None
+        push_down_since, push_is_dead = _push_health(
+            _push_connected(push), push_down_since, time.monotonic()
+        )
+        if push_down_since is not None and not was_down:
+            # One line per drop, not one per second: the rhythm is normal, the
+            # line is there so a log without it means the connection held.
+            _LOGGER.warning("The EZVIZ push connection dropped: waiting for its reconnect.")
+        if push_is_dead:
+            _LOGGER.error(
+                "The EZVIZ push connection has been down for %.0fs: restarting the telemetry.",
+                PUSH_DOWN_EXIT_AFTER,
+            )
             exit_code = 1
             break
 
-        # The local broker reconnects by itself; the only cost of the gap is
-        # dropped publishes, and the next poll republishes the states.
         if not broker.is_connected():
             if not broker_warned:
                 _LOGGER.warning("The MQTT broker connection is down; retrying.")
@@ -426,6 +457,23 @@ def main(argv: list[str] | None = None) -> int:
     broker.disconnect()
     push.stop()
     return exit_code
+
+
+def _push_health(
+    connected: bool, down_since: float | None, now: float
+) -> tuple[float | None, bool]:
+    """One pass of the push health decision: the new clock, and whether to exit.
+
+    A drop starts the clock but exits nothing -- the reconnect is usually a
+    second away. A drop that is still down past PUSH_DOWN_EXIT_AFTER is a death:
+    nothing reconnects it, and the process restart (which re-registers the
+    push) is the only fix. A reconnect anywhere resets the clock.
+    """
+    if connected:
+        return None, False
+    if down_since is None:
+        return now, False
+    return down_since, (now - down_since) >= PUSH_DOWN_EXIT_AFTER
 
 
 def _push_connected(push: Any) -> bool:
