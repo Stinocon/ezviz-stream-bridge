@@ -465,6 +465,40 @@ mock  : camera → :8666 replay → never reaches real litedev → no authorizat
 challenge/response validation at the real cloud. Everything downstream — the `:8820` authorization
 and the media that follows — depends on it.
 
+## Finding 13: the alarm push delivers only on a fresh registration
+
+This one is about the *alarm* push (pyezvizapi's `MQTTClient` against the account's push broker,
+port 1882) — not the camera's own MQTT from Findings 10–12 — but it belongs in the same record:
+it is the channel the telemetry's motion entity rides on, and it is the last piece of this
+camera's cloud dependency that can be observed end to end.
+
+**What the server does.** The push broker accepts a registered client, delivers alarms, and cuts
+the connection roughly every keepalive (60 s). pyezvizapi's client survives the cut on paho's
+automatic reconnect.
+
+**What delivery needs.** Two physical doorbell presses, one evening (2026-12-06), settled it:
+
+- With the telemetry process re-registering every ~62 s (an early build restarted on every
+  cut), a press arrived within seconds, as a `PIR Alarm` push.
+- With one long-lived connection riding out the cuts on paho's reconnect (the next build's
+  grace window), a press half an hour later never arrived: the MQTT connection was up again
+  between cuts — `is_connected()` true, drops logged once a minute — and no alarm moved.
+
+So the reconnect restores the socket, not the delivery. Two trials, one per branch, is all the
+evidence there is — but the pattern they pin is the one that matters operationally: the delivery
+lived and died with the registration's freshness in both. Whether the routing dies because the
+broker drops the subscription at the cut or because the registration itself expires server-side
+was not pinned down — what is pinned is that in the only comparison available, a freshly
+registered session delivered and a reconnected one did not. The telemetry therefore re-registers
+at every cut (stop, register, start), which keeps the session permanently in the only state that
+ever delivered.
+
+**Why nobody noticed before.** The official Home Assistant integration never used this channel:
+its `Motion_Trigger` binary sensor comes from the 30-second status poll. The push's fragility
+was invisible there by construction. Upstream pyezvizapi 2.x replaced the whole mechanism with
+its "channel-99" push; migrating to it is future work, recorded here so the next session does
+not re-derive it.
+
 ## Control-plane conclusion: what is and is not possible without firmware work
 
 Separating observation from inference one last time:

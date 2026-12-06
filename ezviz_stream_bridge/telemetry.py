@@ -78,14 +78,20 @@ TICK_SECONDS = 1.0
 # this window only the first push asks.
 PUSH_POLL_DEBOUNCE = 10.0
 
-# The EZVIZ push server closes the connection about every keepalive (60 s) and
-# paho reconnects on its own; the official integration ran for years on that
-# rhythm. A health check that exits on the first drop would restart the process
-# every minute -- and every exit unregisters the push on the way out. A
-# connection that stays down this long is genuinely dead (the library's own
-# stop() on a malformed payload never reconnects), and that is the only case
-# worth a restart for.
+# The EZVIZ push server closes the connection about every keepalive (60 s). A
+# reconnect restores the MQTT connection but NOT the delivery: in the only
+# trials that could compare them (2026-12-06, docs/investigation.md Finding 13)
+# a freshly registered session delivered and a reconnected one did not. The
+# loop therefore re-registers at every cut. A connection that stays down this
+# long is genuinely dead -- every re-registration attempt is failing, and the
+# process restart is the only fix. The window is a minimum: an attempt in
+# flight can hold the loop past it for as long as its cloud calls take.
 PUSH_DOWN_EXIT_AFTER = 120.0
+
+# One re-registration attempt costs a stop and two cloud calls, and its
+# connection comes up asynchronously. The loop waits this long before judging an
+# attempt and trying another, so a slow handshake is not double-registered away.
+PUSH_REREGISTER_SETTLE = 10.0
 
 # The command topic shape: ezviz/<serial>/<entity>/set -- four segments, the first
 # and last fixed. A named length instead of a bare 4, so the shape reads as a shape.
@@ -394,14 +400,17 @@ def _run_until_stopped(
 ) -> int:
     """The main loop: one pass a second, stopped by a signal or a real failure.
 
-    The push connection gets a grace window because the server cuts it about
-    every keepalive and paho reconnects on its own -- the official integration
-    ran for years on that rhythm. The local broker reconnects by itself too, so
-    a gap there costs only the publishes of that second and a warning.
+    The push connection is re-registered at every cut, because a reconnected
+    session does not deliver. The settle window keeps one attempt from colliding
+    with the next, and a drop that survives all attempts past the grace window
+    is a death: the process restart, which re-registers from scratch, is the
+    only fix left. The local broker reconnects by itself, so a gap there costs
+    only the publishes of that second and a warning.
     """
     stopping = False
     broker_warned = False
     push_down_since: float | None = None
+    settle_until = 0.0
 
     def _on_signal(signum: int, _frame: Any) -> None:
         nonlocal stopping
@@ -412,24 +421,35 @@ def _run_until_stopped(
 
     exit_code = 0
     while not stopping:
-        # A drop that STAYS down is a death (the library's own stop() on a
-        # payload it cannot decode never reconnects), and then the supervisor
-        # restarts the process, which registers the push again.
+        now = time.monotonic()
         was_down = push_down_since is not None
         push_down_since, push_is_dead = _push_health(
-            _push_connected(push), push_down_since, time.monotonic()
+            _push_connected(push), push_down_since, now
         )
         if push_down_since is not None and not was_down:
             # One line per drop, not one per second: the rhythm is normal, the
             # line is there so a log without it means the connection held.
-            _LOGGER.warning("The EZVIZ push connection dropped: waiting for its reconnect.")
+            _LOGGER.warning("The EZVIZ push connection dropped: re-registering.")
         if push_is_dead:
+            # The death is decided before another attempt: a final blocked
+            # re-registration would only delay the restart this exit asks for.
             _LOGGER.error(
                 "The EZVIZ push connection has been down for %.0fs: restarting the telemetry.",
                 PUSH_DOWN_EXIT_AFTER,
             )
             exit_code = 1
             break
+        if push_down_since is not None and not stopping:
+            # No attempts once a stop was asked for: the calls block the main
+            # thread, and the supervisor's shutdown grace is shorter than they
+            # can take. An attempt already in flight when the signal lands can
+            # still overrun it -- that much is inherent to the thread model.
+            settle_until, session_exit = _push_recovery(
+                push, now, settle_until
+            )
+            if session_exit is not None:
+                exit_code = session_exit
+                break
 
         if not broker.is_connected():
             if not broker_warned:
@@ -448,15 +468,31 @@ def _run_until_stopped(
             _LOGGER.error("A telemetry pass failed (%s); continuing.", err)
         time.sleep(TICK_SECONDS)
 
-    # A clean stop tells the broker so entities do not linger "available" behind
-    # a process that is gone; the last will covers the unclean case.
+    _shutdown(broker, telemetry, push)
+    return exit_code
+
+
+def _shutdown(broker: mqtt.Client, telemetry: Telemetry, push: Any) -> None:
+    """Tell the broker, then the push server, that this process is going away.
+
+    A clean stop tells the broker so entities do not linger "available" behind
+    a process that is gone; the last will covers the unclean case. The push
+    stop is best-effort by design: the server has usually already cut us off,
+    and its stop endpoint hangs up mid-request. The broker is told first, so a
+    failure there costs nothing but the unregistration -- which the next
+    registration replaces anyway. It must never raise: the caller's exit code
+    is the supervisor's contract (a rejected session demands a fresh login; a
+    dead push, a restart), and a goodbye is not worth rewriting it.
+    """
     for serial in telemetry.serials:
         broker.publish(f"ezviz/{serial}/availability", OFFLINE, retain=True)
     broker.publish(BRIDGE_AVAILABILITY_TOPIC, OFFLINE, retain=True)
     broker.loop_stop()
     broker.disconnect()
-    push.stop()
-    return exit_code
+    try:
+        push.stop()
+    except Exception as err:  # noqa: BLE001 - the exit code outranks the goodbye
+        _LOGGER.debug("The push stop on shutdown failed (%s); exiting anyway.", err)
 
 
 def _push_health(
@@ -474,6 +510,48 @@ def _push_health(
     if down_since is None:
         return now, False
     return down_since, (now - down_since) >= PUSH_DOWN_EXIT_AFTER
+
+
+def _push_recovery(
+    push: Any, now: float, settle_until: float
+) -> tuple[float, int | None]:
+    """One pass of the push recovery: re-register when due, or wait out a
+    fresh attempt's settle window.
+
+    Returns the new settle deadline and the exit code a rejected session
+    demands (None = keep running). A failed re-registration is retried on the
+    same settle rhythm: the grace window in the health check, not this
+    function, decides when the failures have gone on long enough.
+    """
+    if now < settle_until:
+        return settle_until, None
+    try:
+        _reregister_push(push)
+    except Exception as err:  # noqa: BLE001 - the loop retries or exits
+        if session_rejected(err):
+            _LOGGER.warning("The EZVIZ session expired: exiting for a fresh login.")
+            return settle_until, SESSION_REJECTED_EXIT
+        _LOGGER.warning("The EZVIZ push re-registration failed (%s); retrying.", err)
+    return now + PUSH_REREGISTER_SETTLE, None
+
+
+def _reregister_push(push: Any) -> None:
+    """Recover a cut push session the only way that works: register a fresh one.
+
+    paho's own reconnect restores the MQTT connection but not the delivery --
+    in every trial that could compare them, only a freshly registered session
+    was served alarms (docs/investigation.md, Finding 13). The stop must run
+    even though it usually fails: it joins the old paho loop thread, and it is
+    the only server-side unregistration the old registration ever gets --
+    without it, one zombie registration per cut would pile up at the server.
+    Failures of the fresh registration travel up: the loop retries inside the
+    grace window and exits past it.
+    """
+    try:
+        push.stop()
+    except Exception as err:  # noqa: BLE001 - the stop endpoint hangs up on a cut session
+        _LOGGER.debug("The push stop before re-registration failed (%s); continuing.", err)
+    push.connect()
 
 
 def _push_connected(push: Any) -> bool:

@@ -8,20 +8,30 @@ smoke test exercises against a real broker.
 
 from __future__ import annotations
 
+import signal
 from typing import Any
 
 import pytest
 from pyezvizapi.constants import DeviceSwitchType
 from pyezvizapi.exceptions import EzvizAuthTokenExpired
 
+import ezviz_stream_bridge.telemetry as telemetry_module
 from ezviz_stream_bridge.telemetry import (
     PUSH_DOWN_EXIT_AFTER,
+    PUSH_REREGISTER_SETTLE,
     Telemetry,
     _push_connected,
     _push_health,
+    _push_recovery,
+    _reregister_push,
     parse_command_topic,
 )
-from ezviz_stream_bridge.telemetry_model import Published
+from ezviz_stream_bridge.telemetry_model import (
+    BRIDGE_AVAILABILITY_TOPIC,
+    OFFLINE,
+    Published,
+)
+from ezviz_stream_bridge.token import SESSION_REJECTED_EXIT
 
 
 class FakeCameraClient:
@@ -351,12 +361,12 @@ def test_push_health_check_reads_the_underlying_paho_client() -> None:
 
 
 def test_push_health_tolerates_the_servers_60s_cut() -> None:
-    """The EZVIZ push server closes the connection about every keepalive (60 s) and
-    paho reconnects on its own; the official integration ran on that rhythm for
-    years. A health check that exits on the first `is_connected() == False`
-    restarts the process every minute and, worse, every exit unregisters the
-    push on the way out. The decision is therefore: a drop starts a clock, and
-    only a drop that STAYS down past the grace window is a death."""
+    """The EZVIZ push server closes the connection about every keepalive (60 s),
+    and the loop re-registers at every cut -- a reconnected session does not
+    deliver. The health decision stays separate from the recovery: a drop
+    starts a clock, a recovery anywhere resets it, and only a drop that STAYS
+    down past the grace window -- every re-registration attempt failing -- is a
+    death worth a process restart for."""
     # Healthy: no clock, no exit.
     assert _push_health(connected=True, down_since=None, now=1000.0) == (None, False)
     assert _push_health(connected=True, down_since=900.0, now=1000.0) == (None, False)
@@ -380,3 +390,277 @@ def test_push_health_tolerates_the_servers_60s_cut() -> None:
 
     # A reconnect inside the window resets the clock.
     assert _push_health(connected=True, down_since=1000.0, now=1000.0 + 30.0) == (None, False)
+
+
+class FakePush:
+    """The thin protocol the loop needs from pyezvizapi's push client."""
+
+    def __init__(
+        self,
+        *,
+        stop_error: Exception | None = None,
+        connect_error: Exception | None = None,
+    ) -> None:
+        self.calls: list[str] = []
+        self._stop_error = stop_error
+        self._connect_error = connect_error
+
+    def stop(self) -> None:
+        self.calls.append("stop")
+        if self._stop_error is not None:
+            raise self._stop_error
+
+    def connect(self) -> None:
+        self.calls.append("connect")
+        if self._connect_error is not None:
+            raise self._connect_error
+
+
+def test_reregister_push_renews_the_registration() -> None:
+    """The server routes alarms only to a session it registered moments before:
+    a reconnected-but-not-reregistered connection stays silent (a doorbell press
+    went missing on exactly that, 2026-12-06). Recovery is therefore a full
+    stop-and-register cycle, not a wait for paho's reconnect."""
+    push = FakePush()
+
+    _reregister_push(push)
+
+    assert push.calls == ["stop", "connect"]
+
+
+def test_reregister_push_tolerates_a_stop_that_hangs_up() -> None:
+    """The server has usually already cut the session when the loop notices, and
+    its stop endpoint hangs up mid-request. The stop must still run -- it joins
+    the old paho loop thread and unregisters the old registration server-side --
+    but its failure cannot block the re-registration."""
+    push = FakePush(stop_error=RuntimeError("Remote end closed connection without response"))
+
+    _reregister_push(push)
+
+    assert push.calls == ["stop", "connect"]
+
+
+def test_reregister_push_lets_connect_failures_reach_the_loop() -> None:
+    """A failed re-registration is the loop's decision (retry inside the grace
+    window, exit past it, fresh login on a rejected session), so the exception
+    travels up untouched. pyezvizapi 1.0.5 itself raises the auth errors from
+    the status poll rather than the push calls; the recovery treats both the
+    same, and this pins the contract it answers to."""
+    push = FakePush(connect_error=ValueError("Could not register to EZVIZ mqtt server"))
+
+    with pytest.raises(ValueError, match="Could not register"):
+        _reregister_push(push)
+
+    assert push.calls == ["stop", "connect"]
+
+
+def test_push_recovery_waits_out_a_fresh_attempts_settle_window() -> None:
+    """A re-registration attempt's connection comes up asynchronously; a second
+    attempt inside the settle window would tear down the very session the first
+    one is still building."""
+    push = FakePush()
+
+    settle, exit_code = _push_recovery(push, now=1000.0, settle_until=1005.0)
+
+    assert push.calls == []
+    assert settle == 1005.0
+    assert exit_code is None
+
+
+def test_push_recovery_reregisters_once_per_settle_window() -> None:
+    push = FakePush()
+
+    settle, exit_code = _push_recovery(push, now=1000.0, settle_until=0.0)
+
+    assert push.calls == ["stop", "connect"]
+    assert settle == 1000.0 + PUSH_REREGISTER_SETTLE
+    assert exit_code is None
+
+
+def test_push_recovery_retries_a_failed_attempt_on_the_same_rhythm() -> None:
+    push = FakePush(connect_error=RuntimeError("push server unreachable"))
+
+    settle, exit_code = _push_recovery(push, now=1000.0, settle_until=0.0)
+
+    assert push.calls == ["stop", "connect"]
+    assert settle == 1000.0 + PUSH_REREGISTER_SETTLE
+    assert exit_code is None
+
+
+def test_push_recovery_demands_a_fresh_login_on_a_rejected_session() -> None:
+    push = FakePush(connect_error=EzvizAuthTokenExpired())
+
+    settle, exit_code = _push_recovery(push, now=1000.0, settle_until=0.0)
+
+    assert push.calls == ["stop", "connect"]
+    assert exit_code == SESSION_REJECTED_EXIT
+
+
+class _PahoView:
+    """What `_push_connected` reads through: the scripted answer, one per look."""
+
+    def __init__(self, owner: ScriptedPush) -> None:
+        self._owner = owner
+
+    def is_connected(self) -> bool:
+        return self._owner._answer()
+
+
+class ScriptedPush:
+    """A push whose connection answers from a script, one answer per read; an
+    answer already popped is sticky until the script or a connect() overrides
+    it. `signal_after_reads` raises SIGTERM on that read, so the loop's own
+    signal handling is what stops it -- no test reaches around the loop."""
+
+    def __init__(
+        self,
+        script: list[bool],
+        *,
+        connect_error: Exception | None = None,
+        signal_after_reads: int | None = None,
+    ) -> None:
+        self._script = list(script)
+        self._up = False
+        self._reads = 0
+        self._connect_error = connect_error
+        self._signal_after_reads = signal_after_reads
+        self.calls: list[str] = []
+        self.mqtt_client = _PahoView(self)
+
+    def _answer(self) -> bool:
+        if self._script:
+            self._up = self._script.pop(0)
+        self._reads += 1
+        if self._signal_after_reads is not None and self._reads >= self._signal_after_reads:
+            signal.raise_signal(signal.SIGTERM)
+        return self._up
+
+    def stop(self) -> None:
+        self.calls.append("stop")
+
+    def connect(self) -> None:
+        self.calls.append("connect")
+        if self._connect_error is not None:
+            raise self._connect_error
+        self._up = True
+
+
+class FakeBroker:
+    """The loop's needs from the local broker: alive, recording, stoppable."""
+
+    def __init__(self) -> None:
+        self.published: dict[str, str] = {}
+        self.stopped = False
+
+    def is_connected(self) -> bool:
+        return True
+
+    def publish(self, topic: str, payload: str, retain: bool = False) -> None:  # noqa: ARG002
+        self.published[topic] = payload
+
+    def loop_stop(self) -> None:
+        self.stopped = True
+
+    def disconnect(self) -> None:
+        pass
+
+
+class FakeTime:
+    """The loop's needs from the clock: reads and one second per sleep."""
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:  # noqa: ARG002
+        self.now += 1.0
+
+
+def _loop(
+    push: ScriptedPush, monkeypatch: pytest.MonkeyPatch
+) -> tuple[int, FakeBroker]:
+    telemetry, _, _, _ = _telemetry()
+    broker = FakeBroker()
+    monkeypatch.setattr(telemetry_module, "time", FakeTime())
+    exit_code = telemetry_module._run_until_stopped(telemetry, broker, push)
+    return exit_code, broker
+
+
+def test_the_loop_reregisters_at_every_cut_and_survives_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The behavior the whole change exists for, at the loop level: a cut is
+    answered with a stop-and-register, and a fresh registration is served."""
+    push = ScriptedPush(script=[True, False], signal_after_reads=4)
+
+    exit_code, broker = _loop(push, monkeypatch)
+
+    # The recovery pair, then the shutdown goodbye the loop owes the server.
+    assert push.calls == ["stop", "connect", "stop"]
+    assert exit_code == 0
+    assert broker.stopped is True
+    assert broker.published["ezviz/BE9999999/availability"] == OFFLINE
+    assert broker.published[BRIDGE_AVAILABILITY_TOPIC] == OFFLINE
+
+
+def test_the_loop_keps_reregistering_until_the_grace_window_runs_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A push that reconnects at the MQTT level but never carries alarms again
+    is a death: the loop keeps retrying on the settle rhythm and then asks the
+    supervisor for a restart, rather than running silent forever."""
+    push = ScriptedPush(script=[False] * 400)
+
+    exit_code, _ = _loop(push, monkeypatch)
+
+    assert exit_code == 1
+    # Twelve attempts on the settle rhythm (a cut every 10 s inside the 120 s
+    # window), then the shutdown goodbye.
+    assert push.calls == ["stop", "connect"] * 12 + ["stop"]
+
+
+def test_the_loop_exits_for_a_fresh_login_when_the_session_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rejected session is not retryable: the re-registration hands the loop
+    the exit code that makes the supervisor renew the token."""
+    push = ScriptedPush(script=[False], connect_error=EzvizAuthTokenExpired())
+
+    exit_code, _ = _loop(push, monkeypatch)
+
+    assert exit_code == SESSION_REJECTED_EXIT
+    assert push.calls == ["stop", "connect", "stop"]
+
+
+def test_the_loop_stops_launching_attempts_once_a_stop_is_asked_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stop signal during an outage must not buy another blocking round of
+    cloud calls: the shutdown path outranks the recovery."""
+    push = ScriptedPush(script=[False] * 400, signal_after_reads=3)
+
+    exit_code, _ = _loop(push, monkeypatch)
+
+    assert exit_code == 0
+    # One attempt before the signal, none after it, then the shutdown goodbye.
+    assert push.calls == ["stop", "connect", "stop"]
+
+
+def test_a_push_stop_that_hangs_up_on_shutdown_does_not_eat_the_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The exit code is the supervisor's contract; the goodbye to the push
+    server is not -- it has usually already cut us off."""
+    push = ScriptedPush(script=[False], connect_error=EzvizAuthTokenExpired())
+    push.stop = None  # type: ignore[method-assign]
+    hung_up = push
+    hung_up.stop = lambda: (_ for _ in ()).throw(RuntimeError("Remote end closed"))  # type: ignore[method-assign]
+
+    exit_code, _ = _loop(hung_up, monkeypatch)
+
+    assert exit_code == SESSION_REJECTED_EXIT
+    # Only the connect was recorded: every stop raised, and neither the
+    # recovery nor the shutdown let that change the exit code.
+    assert hung_up.calls == ["connect"]
