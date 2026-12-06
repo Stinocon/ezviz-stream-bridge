@@ -225,3 +225,26 @@ def test_a_session_that_never_saw_video_hands_the_cooldown_its_reason() -> None:
         assert calls == [1], "the no-video session never reached the cooldown callback"
     finally:
         hub.unsubscribe(subscription)
+
+
+def test_an_unsubscribed_consumers_read_ends_instead_of_spinning() -> None:
+    """`unsubscribe` is the path every consumer disconnect takes -- the peer
+    closing its HTTP connection, the normal go2rtc/Frigate reconnect cycle. The
+    subscription it discards must be finished: the handler thread serves the
+    consumer from `read()`, and a discarded-but-unfinished subscription makes
+    every read time out as an empty chunk forever -- one leaked thread and one
+    leaked socket per disconnect, plus a `/status` count that never comes down."""
+    hub, sessions = _hub()
+    subscription = hub.subscribe(1)
+    _wait_for_data(subscription)
+
+    hub.unsubscribe(subscription)
+
+    # The handler's loop ends: read() reports the end instead of an endless
+    # run of empty timeouts.
+    deadline = time.monotonic() + 2
+    result: bytes | None = b""
+    while result == b"" and time.monotonic() < deadline:
+        result = subscription.read(timeout=0.05)
+    assert result is None
+    assert subscription.reason == "client gone"

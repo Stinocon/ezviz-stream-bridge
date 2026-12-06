@@ -82,14 +82,15 @@ TICK_SECONDS = 1.0
 # this window only the first push asks.
 PUSH_POLL_DEBOUNCE = 10.0
 
-# The EZVIZ push server closes the connection about every keepalive (60 s). A
-# reconnect restores the MQTT connection but NOT the delivery: in the only
-# trials that could compare them (2026-12-06, docs/investigation.md Finding 13)
-# a freshly registered session delivered and a reconnected one did not. The
-# loop therefore re-registers at every cut. A connection that stays down this
-# long is genuinely dead -- every re-registration attempt is failing, and the
-# process restart is the only fix. The window is a minimum: an attempt in
-# flight can hold the loop past it for as long as its cloud calls take.
+# The EZVIZ push server closes the connection about every keepalive (60 s), and
+# on this account the channel has never delivered an alarm in any state tried
+# (docs/investigation.md, Finding 13). The loop still re-registers at every
+# cut: the connection stays registered and healthy for the day the channel
+# starts delivering, and a re-registration is also the only recovery from the
+# library's own stop() on a payload it cannot decode. A connection that stays
+# down this long is genuinely dead -- every re-registration attempt is failing,
+# and the process restart is the only fix. The window is a minimum: an attempt
+# in flight can hold the loop past it for as long as its cloud calls take.
 PUSH_DOWN_EXIT_AFTER = 120.0
 
 # One re-registration attempt costs a stop and two cloud calls, and its
@@ -302,15 +303,19 @@ class Telemetry:
         # nothing (Finding 13), the only one there is. The window is anchored to
         # the alarm's own time via `Seconds_Last_Trigger`, not to when the poll
         # happened to see it: the expiry is the alarm's sixty seconds, and a
-        # slower poll stretches nothing. Whichever source sees the alarm first
-        # opens the window; both share the expiry clock.
+        # slower poll stretches nothing. An alarm the status says is already
+        # older than the configured delay is not armed at all: the fallback
+        # anchor (now, no age reported) exists for a camera without the age,
+        # not for an age this configuration considers over. Whichever source
+        # sees the alarm first opens the window; both share the expiry clock.
         if status.get("Motion_Trigger"):
             age = status.get("Seconds_Last_Trigger")
-            anchor = self._now()
-            if isinstance(age, (int, float)) and 0.0 <= age <= self._motion_off_delay:
-                anchor -= age
-            self._last_alert_at[serial] = anchor
-            motion_active = True
+            if age is None or not isinstance(age, (int, float)) or age < 0:
+                self._last_alert_at[serial] = self._now()
+                motion_active = True
+            elif age <= self._motion_off_delay:
+                self._last_alert_at[serial] = self._now() - age
+                motion_active = True
         self._publish(
             discovery_messages(status, discovery_prefix=self._discovery_prefix)
         )
@@ -401,7 +406,18 @@ def main(argv: list[str] | None = None) -> int:
 
     push = _connect_push(client, telemetry)
 
-    telemetry.start()
+    # The first poll happens outside the loop's tick wrapper, and it talks to
+    # the cloud too: a rejected session here must end the process the same way
+    # the loop's would, with the exit code the supervisor knows to answer with a
+    # fresh login -- not as a generic crash the next start retries on the dead
+    # token.
+    try:
+        telemetry.start()
+    except Exception as err:  # noqa: BLE001 - same rule as the loop's tick
+        if session_rejected(err):
+            _LOGGER.warning("The EZVIZ session expired: exiting for a fresh login.")
+            return SESSION_REJECTED_EXIT
+        raise
 
     _LOGGER.info(
         "Telemetry up: %d camera(s), pushing alarms to %s:%d, polling every %.0fs.",
@@ -555,16 +571,18 @@ def _push_recovery(
 
 
 def _reregister_push(push: Any) -> None:
-    """Recover a cut push session the only way that works: register a fresh one.
+    """Re-register a cut push session: stop the old one, register a fresh one.
 
-    paho's own reconnect restores the MQTT connection but not the delivery --
-    in every trial that could compare them, only a freshly registered session
-    was served alarms (docs/investigation.md, Finding 13). The stop must run
-    even though it usually fails: it joins the old paho loop thread, and it is
-    the only server-side unregistration the old registration ever gets --
-    without it, one zombie registration per cut would pile up at the server.
-    Failures of the fresh registration travel up: the loop retries inside the
-    grace window and exits past it.
+    The channel has not delivered on this account in any state tried (Finding
+    13), so this is not a delivery fix -- it is upkeep: the session stays
+    freshly registered and healthy for the day the server starts serving it,
+    and a fresh registration is also the only recovery from the library's own
+    stop() on a payload it cannot decode. The stop must run even though it
+    usually fails: it joins the old paho loop thread, and it is the only
+    server-side unregistration the old registration ever gets -- without it,
+    one zombie registration per cut would pile up at the server. Failures of
+    the fresh registration travel up: the loop retries inside the grace window
+    and exits past it.
     """
     try:
         push.stop()

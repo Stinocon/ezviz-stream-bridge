@@ -421,10 +421,11 @@ class FakePush:
 
 
 def test_reregister_push_renews_the_registration() -> None:
-    """The server routes alarms only to a session it registered moments before:
-    a reconnected-but-not-reregistered connection stays silent (a doorbell press
-    went missing on exactly that, 2026-12-06). Recovery is therefore a full
-    stop-and-register cycle, not a wait for paho's reconnect."""
+    """A cut session is recovered with a full stop-and-register cycle, not a
+    wait for paho's reconnect: the channel has not delivered on this account in
+    any state tried (Finding 13), but the session is kept freshly registered
+    and healthy for the day it does, and only a fresh registration recovers
+    the library's own stop() on a payload it cannot decode."""
     push = FakePush()
 
     _reregister_push(push)
@@ -728,3 +729,22 @@ def test_the_polls_window_is_anchored_to_the_alarm_not_the_poll() -> None:
     telemetry.tick()
     assert recorder.topics()["ezviz/BE9999999/motion"] == OFF
     assert client.status_all_calls == 2
+
+
+def test_an_alarm_older_than_the_off_delay_is_not_armed_by_the_poll() -> None:
+    """`Motion_Trigger` is sixty-second-fresh, but the off delay is configurable:
+    with a delay of thirty, an alarm forty-five seconds old is inside the
+    library's freshness window yet past the window this instance is configured
+    to publish. The poll must not arm it as fresh -- the fallback anchor exists
+    for a camera that does not report the age, not for an age this
+    configuration considers over."""
+    telemetry, recorder, client, clock = _telemetry(
+        poll_interval=90.0, motion_off_delay=30.0
+    )
+    telemetry.start()
+    client.statuses["BE9999999"]["Motion_Trigger"] = True
+    client.statuses["BE9999999"]["Seconds_Last_Trigger"] = 45.0
+    clock.advance(90)
+    telemetry.tick()
+
+    assert recorder.topics()["ezviz/BE9999999/motion"] == OFF

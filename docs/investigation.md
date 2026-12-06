@@ -465,39 +465,51 @@ mock  : camera → :8666 replay → never reaches real litedev → no authorizat
 challenge/response validation at the real cloud. Everything downstream — the `:8820` authorization
 and the media that follows — depends on it.
 
-## Finding 13: the alarm push delivers only on a fresh registration
+## Finding 13: the alarm push has never delivered, and the motion rides the poll
 
 This one is about the *alarm* push (pyezvizapi's `MQTTClient` against the account's push broker,
 port 1882) — not the camera's own MQTT from Findings 10–12 — but it belongs in the same record:
-it is the channel the telemetry's motion entity rides on, and it is the last piece of this
-camera's cloud dependency that can be observed end to end.
+it was the channel the telemetry's motion entity was designed to ride on, and it is the last
+piece of this camera's cloud dependency that can be observed end to end.
 
-**What the server does.** The push broker accepts a registered client, delivers alarms, and cuts
-the connection roughly every keepalive (60 s). pyezvizapi's client survives the cut on paho's
-automatic reconnect.
+**What the server does.** The push broker accepts a registered client — registration succeeds,
+tickets and clientIds come back — and cuts the connection roughly every keepalive (60 s).
+pyezvizapi's client survives the cut on paho's automatic reconnect.
 
-**What delivery needs.** Two physical doorbell presses, one evening (2026-12-06), settled it:
+**What delivery needs.** Nothing, because there has not been any. The evening of 2026-12-06
+produced three physical presses, each while the channel was in a different state, and none
+produced a push:
 
-- With the telemetry process re-registering every ~62 s (an early build restarted on every
-  cut), a press arrived within seconds, as a `PIR Alarm` push.
-- With one long-lived connection riding out the cuts on paho's reconnect (the next build's
-  grace window), a press half an hour later never arrived: the MQTT connection was up again
-  between cuts — `is_connected()` true, drops logged once a minute — and no alarm moved.
+- A press with the telemetry process restarting every ~62 s (an early build restarted on every
+  cut). At the time this read as "a fresh registration delivered within seconds" — that reading
+  was wrong: the process's *startup status poll* had read the alarm record from the cloud, and
+  the automation that fired did so on the official integration's sensor, which was still
+  installed and is itself a poll (see below). The misattribution stood until the next two
+  presses forced it out.
+- A press with one long-lived connection riding out the cuts on paho's reconnect: never
+  delivered. The MQTT connection was up between cuts — `is_connected()` true, drops logged
+  once a minute — and no alarm moved; the cloud's alarm record surfaced only through the next
+  status poll.
+- A press with the telemetry re-registering at every cut (stop, register, connect, about once a
+  minute): never delivered either. This is the reading that closes the question — a *freshly
+  registered* session did not deliver any more than a reconnected one did.
 
-So the reconnect restores the socket, not the delivery. Two trials, one per branch, is all the
-evidence there is — but the pattern they pin is the one that matters operationally: the delivery
-lived and died with the registration's freshness in both. Whether the routing dies because the
-broker drops the subscription at the cut or because the registration itself expires server-side
-was not pinned down — what is pinned is that in the only comparison available, a freshly
-registered session delivered and a reconnected one did not. The telemetry therefore re-registers
-at every cut (stop, register, start), which keeps the session permanently in the only state that
-ever delivered.
+So the initial diagnosis ("delivery follows the registration's freshness") was an artifact of
+the restart loop's startup polls, and the corrected conclusion is simpler: on this account, the
+push channel has not delivered a single alarm in any state tried. Whether the server never
+routes to this app key, drops the subscription at the cut, or expires the registration
+server-side was not pinned down — every variant of "the client is the problem" that could be
+tried from the client side has been. The telemetry still re-registers at every cut (the
+connection is kept registered and healthy for the day the channel starts working), but since
+0.2.12 the motion entity is armed by the status poll: the status carries `Motion_Trigger`, the
+same sixty-second-fresh signal the official integration's sensor always ran on.
 
 **Why nobody noticed before.** The official Home Assistant integration never used this channel:
-its `Motion_Trigger` binary sensor comes from the 30-second status poll. The push's fragility
-was invisible there by construction. Upstream pyezvizapi 2.x replaced the whole mechanism with
-its "channel-99" push; migrating to it is future work, recorded here so the next session does
-not re-derive it.
+its `Motion_Trigger` binary sensor comes from the 30-second status poll — which is also why
+"motion via poll" is not a compromise but a return to the mechanism the door automation was
+timed against for years. Upstream pyezvizapi 2.x replaced the whole push mechanism with its
+"channel-99"; migrating to it is the future work that could make the push real, recorded here
+so the next session does not re-derive it.
 
 ## Control-plane conclusion: what is and is not possible without firmware work
 

@@ -36,6 +36,38 @@ from pyezvizapi.exceptions import (
 _LOGGER = logging.getLogger(__name__)
 
 
+def write_owner_only(path: Path, text: str) -> None:
+    """Write a credential file the way a credential must be written.
+
+    Owner-only and atomically: the mode belongs to the open, so the credential
+    never exists with the umask's default permissions -- not even for the
+    moment between the write and a chmod. O_EXCL after the unlink means a
+    symlink planted at the tmp path fails the open instead of being written
+    through, and the rename means a crash mid-write cannot leave a corrupt file
+    behind. The chmod afterwards normalizes what a restrictive umask may have
+    stripped from the mode.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.unlink(missing_ok=True)
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    owned = False
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            owned = True  # from here the with owns the descriptor
+            handle.write(text)
+    except BaseException:
+        # A partial write must not leave a tmp behind (the next write would
+        # O_EXCL refuse to reuse it) nor leak the descriptor if fdopen itself
+        # failed.
+        if not owned:
+            os.close(descriptor)
+        temporary.unlink(missing_ok=True)
+        raise
+    os.chmod(temporary, 0o600)
+    temporary.replace(path)
+
+
 def read_token_file(path: Path) -> dict[str, Any] | None:
     """Return a stored token that at least carries a session, or None.
 
@@ -373,27 +405,4 @@ class TokenStore:
             self._write_locked(token)
 
     def _write_locked(self, token: dict[str, Any]) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self._path.with_suffix(self._path.suffix + ".tmp")
-        # The token is a bearer credential for the whole EZVIZ account, not just this
-        # camera, so it must never exist with the umask's default permissions -- not even
-        # for the moment between the write and a chmod. The mode belongs to the open, and
-        # O_EXCL after the unlink means a symlink planted at the tmp path fails the open
-        # instead of being written through. The chmod afterwards normalizes what a
-        # restrictive umask may have stripped from the mode.
-        temporary.unlink(missing_ok=True)
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        owned = False
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                owned = True  # from here the with owns the descriptor
-                handle.write(json.dumps(token))
-        except BaseException:
-            # A partial write must not leave a tmp behind (the next write would O_EXCL
-            # refuse to reuse it) nor leak the descriptor if fdopen itself failed.
-            if not owned:
-                os.close(descriptor)
-            temporary.unlink(missing_ok=True)
-            raise
-        os.chmod(temporary, 0o600)
-        temporary.replace(self._path)
+        write_owner_only(self._path, json.dumps(token))

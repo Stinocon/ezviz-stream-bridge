@@ -31,6 +31,7 @@ from .token import (
     TokenStore,
     UserActionRequiredError,
     read_token_file,
+    write_owner_only,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -469,7 +470,7 @@ class Supervisor:
             }
         )
         try:
-            DEFAULT_MQTT_CREDENTIALS.write_text(payload, encoding="utf-8")
+            write_owner_only(DEFAULT_MQTT_CREDENTIALS, payload)
         except OSError as err:
             # Not fatal: the telemetry starts without credentials, and its own
             # error on a broker that wants them is the clearer message.

@@ -8,6 +8,7 @@ clean slate. None of these tests sleep -- the clock is injected.
 from __future__ import annotations
 
 import logging
+import stat
 from importlib import metadata
 from pathlib import Path
 
@@ -432,3 +433,28 @@ def test_telemetry_credentials_travel_as_a_file_not_a_flag(
     assert "broker-secret" not in command
     assert "--mqtt-credentials-file" in command
     assert "--mqtt-username" not in command
+
+
+def test_telemetry_credentials_file_is_owner_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The broker password authorizes the very topics that command the camera;
+    its file gets the same discipline the token and the media keys already
+    live by -- owner-only at the open, atomic rename -- never the umask's
+    0644."""
+    credentials = tmp_path / "mqtt_credentials.json"
+
+    def fake_popen(command: list[str]) -> _FakeProcess:
+        return _FakeProcess()
+
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(supervisor_module, "DEFAULT_MQTT_CREDENTIALS", credentials)
+    supervisor = _supervisor(
+        mqtt_host="core-mosquitto",
+        mqtt_username="bridge",
+        mqtt_password="broker-secret",  # noqa: S106 - a fixture value, not a credential
+    )
+    supervisor._start(supervisor._telemetry)
+
+    mode = stat.S_IMODE(credentials.stat().st_mode)
+    assert mode == 0o600

@@ -7,10 +7,11 @@
 Serves the video and audio from an EZVIZ camera as MPEG-TS over HTTP, so go2rtc, Frigate, or
 anything else that speaks FFmpeg can use a camera that offers no RTSP.
 
-Since 0.2.9 it also publishes the camera's *state* to a local MQTT broker: motion from the
-EZVIZ push connection, battery, switches, the last alarm -- as Home Assistant discovery, so
-the official EZVIZ integration is no longer needed for its entities (its camera entity and
-PTZ buttons excepted). The add-on README has the
+Since 0.2.9 it also publishes the camera's *state* to a local MQTT broker: motion (from the
+status poll since 0.2.12 -- the alarm push has yet to deliver on the account this was built
+for), battery, switches, the last alarm -- as Home Assistant discovery, so the official EZVIZ
+integration is no longer needed for its entities (its camera entity and PTZ buttons excepted).
+The add-on README has the
 [telemetry section](https://github.com/Stinocon/addons/tree/master/ezviz-stream-bridge#mqtt-telemetry-the-cameras-state-without-the-official-integration).
 
 This is the source repository. Installed as a Home Assistant add-on from
@@ -334,9 +335,9 @@ tools/verify_rtp_against_addon.sh
 [pyezvizapi](https://github.com/RenierM26/pyEzvizApi) by RenierM26 does the entire EZVIZ
 protocol implementation — cloud API, stream framing, and the MPEG-PS remux helper this project
 replaced with its own interruptible one. It is also what the official Home
-Assistant EZVIZ integration uses, so for entities (doorbell, motion, battery, switches) install
-that integration rather than expecting them here: this project deliberately only does the
-stream.
+Assistant EZVIZ integration uses. This project used to stop at the stream; since 0.2.9 its
+telemetry publishes the entities the official integration covered (motion, battery, switches,
+the last alarm), so on a Frigate-only instance that integration has nothing left to hold.
 
 ## Licence
 

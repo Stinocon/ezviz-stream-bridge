@@ -190,6 +190,13 @@ class StreamHub:
         """Remove one consumer and abort the upstream only after the last one leaves."""
         with self._condition:
             self._subscribers.discard(subscription)
+            # The discarded subscription must be finished here, not left for the
+            # producer's teardown (which only sees subscriptions still in the set):
+            # the consumer's handler thread serves `read()` until it reports None,
+            # and an unfinished-but-discarded subscription makes every read time out
+            # as an empty chunk forever -- one leaked thread and socket per
+            # disconnect, on exactly the path every consumer reconnect takes.
+            subscription._finish("client gone")
             if not self._subscribers and self._session is not None:
                 self._session.abort("client gone")
             self._condition.notify_all()
