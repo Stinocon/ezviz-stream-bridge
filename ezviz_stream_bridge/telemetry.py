@@ -7,10 +7,14 @@ battery updates, not the streams. What it does:
 - one MQTT connection to the *local* broker, with Home Assistant discovery for
   every camera, so entities appear on their own and the official EZVIZ
   integration can be dropped;
-- one push connection to the EZVIZ cloud for alarms in real time, because a
-  battery camera cannot be polled for them -- it is asleep;
-- one status poll per interval, because the push only carries alarms: battery,
-  switches and the rest still need asking for.
+- one push connection to the EZVIZ cloud for alarms in real time, for the day
+  that channel delivers -- on this account it has not yet (Finding 13), and the
+  loop re-registers it every cut to keep it ready;
+- one status poll per interval: battery, switches and the rest, and the motion
+  itself -- the status carries `Motion_Trigger`, the same sixty-second-fresh
+  signal the official integration's sensor ran on. An interval at or under
+  sixty seconds catches every alarm; thirty gives the motion the latency that
+  sensor always had.
 
 Local-only is not on offer for these cameras: the push and the status come from
 the same cloud the video does, and `docs/investigation.md` is the record of why
@@ -292,6 +296,21 @@ class Telemetry:
             return
 
         motion_active = serial in self._last_alert_at
+        # The poll is also a motion source. `Motion_Trigger` is the same
+        # tz-aware, sixty-second-fresh signal the official integration ran its
+        # motion on for years -- and, for accounts whose push channel delivers
+        # nothing (Finding 13), the only one there is. The window is anchored to
+        # the alarm's own time via `Seconds_Last_Trigger`, not to when the poll
+        # happened to see it: the expiry is the alarm's sixty seconds, and a
+        # slower poll stretches nothing. Whichever source sees the alarm first
+        # opens the window; both share the expiry clock.
+        if status.get("Motion_Trigger"):
+            age = status.get("Seconds_Last_Trigger")
+            anchor = self._now()
+            if isinstance(age, (int, float)) and 0.0 <= age <= self._motion_off_delay:
+                anchor -= age
+            self._last_alert_at[serial] = anchor
+            motion_active = True
         self._publish(
             discovery_messages(status, discovery_prefix=self._discovery_prefix)
         )

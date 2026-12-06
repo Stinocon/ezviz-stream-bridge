@@ -35,7 +35,11 @@ DEFAULT_REGION = "apiieu.ezvizlife.com"
 # The telemetry timing defaults, named once and shared by the dataclass, the
 # option parser and the telemetry CLI: a bare 300.0 or 60.0 in each of the three
 # is three copies that drift apart on the first edit.
-TELEMETRY_POLL_INTERVAL_DEFAULT = 300.0
+# Sixty seconds, not the old three hundred: the poll is the motion source that
+# actually delivers (the push channel has not, on this account -- Finding 13),
+# and `Motion_Trigger` is only true while an alarm is inside its sixty-second
+# window. A poll slower than the window misses most alarms outright.
+TELEMETRY_POLL_INTERVAL_DEFAULT = 60.0
 MOTION_OFF_DELAY_DEFAULT = 60.0
 
 
@@ -111,10 +115,13 @@ class BridgeConfig:
     mqtt_username: str = ""
     mqtt_password: str = ""
     mqtt_discovery_prefix: str = "homeassistant"
-    # Seconds between two status polls of every camera. The push connection brings
-    # alarms in real time; the poll is what keeps battery, switches and the IPs
-    # current, so it can be relaxed. Zero is refused: without a poll there is no
-    # availability either, and a dead telemetry would look alive.
+    # Seconds between two status polls of every camera. The poll carries the
+    # motion too -- `Motion_Trigger` in the status is only true for the sixty
+    # seconds after an alarm, so an interval past sixty means most alarms are
+    # missed and the motion entity barely works; thirty trades one more call a
+    # minute for the latency the official integration's sensor had. Zero is
+    # refused: without a poll there is no availability either, and a dead
+    # telemetry would look alive.
     telemetry_poll_interval: float = TELEMETRY_POLL_INTERVAL_DEFAULT
     # Seconds after the last alarm that the motion entity stays on. Sixty matches
     # the official integration's window, which the door automation's timing is

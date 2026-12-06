@@ -311,7 +311,7 @@ def test_telemetry_defaults_to_off_and_documented_defaults() -> None:
     assert config.mqtt_username == ""
     assert config.mqtt_password == ""
     assert config.mqtt_discovery_prefix == "homeassistant"
-    assert config.telemetry_poll_interval == 300.0
+    assert config.telemetry_poll_interval == 60.0
     assert config.motion_off_delay == 60.0
 
 

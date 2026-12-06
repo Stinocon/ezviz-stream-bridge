@@ -28,7 +28,9 @@ from ezviz_stream_bridge.telemetry import (
 )
 from ezviz_stream_bridge.telemetry_model import (
     BRIDGE_AVAILABILITY_TOPIC,
+    OFF,
     OFFLINE,
+    ON,
     Published,
 )
 from ezviz_stream_bridge.token import SESSION_REJECTED_EXIT
@@ -90,6 +92,8 @@ def _status() -> dict[str, Any]:
         "battery_level": 96,
         "switches": {3: True, 22: False},
         "deviceInfos": {"name": "Door viewer", "deviceType": "CS-CP4"},
+        "Motion_Trigger": False,
+        "Seconds_Last_Trigger": 0.0,
     }
 
 
@@ -664,3 +668,63 @@ def test_a_push_stop_that_hangs_up_on_shutdown_does_not_eat_the_exit_code(
     # Only the connect was recorded: every stop raised, and neither the
     # recovery nor the shutdown let that change the exit code.
     assert hung_up.calls == ["connect"]
+
+
+def test_the_poll_arms_motion_on_the_alarm_anchored_window() -> None:
+    """The status's `Motion_Trigger` is the same signal the official integration
+    ran its motion on for years -- the library computes it against the camera's
+    own timezone, fresh for sixty seconds. This account's alarms only ever
+    surface through the status (the push channel has not delivered yet,
+    Finding 13), so the poll arming the window is what makes the motion entity
+    work at all. The window is the shared one: armed here, it expires on the
+    same clock the push path uses -- and, pinned below, without another poll
+    to blame the OFF on."""
+    telemetry, recorder, client, clock = _telemetry(poll_interval=90.0)
+    telemetry.start()
+    assert client.status_all_calls == 1
+
+    client.statuses["BE9999999"]["Motion_Trigger"] = True
+    client.statuses["BE9999999"]["Seconds_Last_Trigger"] = 5.0
+    clock.advance(90)
+    telemetry.tick()  # the poll sees the alarm five seconds old: armed, ON
+    assert recorder.topics()["ezviz/BE9999999/motion"] == ON
+    assert client.status_all_calls == 2
+
+    # The alarm flag is gone from the status, but no poll is due yet: the ON
+    # that survives here lives on the shared window alone.
+    client.statuses["BE9999999"]["Motion_Trigger"] = False
+    clock.advance(30)
+    telemetry.tick()
+    assert recorder.topics()["ezviz/BE9999999/motion"] == ON
+    assert client.status_all_calls == 2
+
+    # The window closes on the expiry clock, still without a poll: the OFF is
+    # the expiry's, not a stale status's.
+    clock.advance(31)
+    telemetry.tick()
+    assert recorder.topics()["ezviz/BE9999999/motion"] == OFF
+    assert client.status_all_calls == 2
+
+
+def test_the_polls_window_is_anchored_to_the_alarm_not_the_poll() -> None:
+    """An alarm seen late -- fifty-nine seconds old, still inside the library's
+    sixty-second freshness window -- must open a window that closes sixty
+    seconds after the ALARM, not sixty seconds after the poll that happened to
+    see it: `Seconds_Last_Trigger` is the anchor, and the door automation's
+    timings are written against the alarm's sixty seconds."""
+    telemetry, recorder, client, clock = _telemetry(poll_interval=90.0)
+    telemetry.start()
+    client.statuses["BE9999999"]["Motion_Trigger"] = True
+    client.statuses["BE9999999"]["Seconds_Last_Trigger"] = 59.0
+    clock.advance(90)
+    telemetry.tick()  # armed and ON, the alarm almost a minute old already
+    assert recorder.topics()["ezviz/BE9999999/motion"] == ON
+    assert client.status_all_calls == 2
+
+    # Five seconds later the window must be closed -- a poll-time anchor would
+    # have kept it open for another fifty-five -- and no poll ran to say so.
+    client.statuses["BE9999999"]["Motion_Trigger"] = False
+    clock.advance(5)
+    telemetry.tick()
+    assert recorder.topics()["ezviz/BE9999999/motion"] == OFF
+    assert client.status_all_calls == 2
