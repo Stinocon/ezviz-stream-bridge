@@ -99,6 +99,8 @@ def _supervisor(  # noqa: PLR0913 - one keyword per knob the tests turn
     log_ffmpeg_stderr: bool = False,
     audio_window: float | None = None,
     decrypt_encrypted_video: bool | None = None,
+    mqtt_host: str = "",
+    mqtt_password: str = "",
     **waits: float,
 ) -> Supervisor:
     options: dict[str, object] = {
@@ -107,6 +109,8 @@ def _supervisor(  # noqa: PLR0913 - one keyword per knob the tests turn
         "region": "apiieu.ezvizlife.com",
         "cameras": [{"serial": "BB1234567", "port": 8558}],
         "log_ffmpeg_stderr": log_ffmpeg_stderr,
+        "mqtt_host": mqtt_host,
+        "mqtt_password": mqtt_password,
         **waits,
     }
     if audio_window is not None:
@@ -371,3 +375,60 @@ def test_a_typed_verification_code_is_stored_without_asking_the_cloud(
 
     assert built == []
     assert keys.get("BB1234567") == "THECODE"
+
+
+def test_telemetry_is_not_run_without_an_mqtt_host() -> None:
+    supervisor = _supervisor()
+
+    assert supervisor._telemetry is None
+
+
+def test_telemetry_is_supervised_when_mqtt_is_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One telemetry process covers every camera: the push connection is per account."""
+    captured: dict[str, list[str]] = {}
+
+    def fake_popen(command: list[str]) -> _FakeProcess:
+        captured["command"] = command
+        return _FakeProcess()
+
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", fake_popen)
+    supervisor = _supervisor(mqtt_host="core-mosquitto")
+
+    assert supervisor._telemetry is not None
+    supervisor._start(supervisor._telemetry)
+
+    command = captured["command"]
+    assert command[command.index("-m") + 1] == "ezviz_stream_bridge.telemetry"
+    # Every camera is passed, because the status poll walks the same list.
+    assert command[command.index("--serial") + 1] == "BB1234567"
+    assert command[command.index("--mqtt-host") + 1] == "core-mosquitto"
+
+
+def test_telemetry_credentials_travel_as_a_file_not_a_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The broker password opens the very topics that control the camera; a
+    command-line flag is world-readable in the process table for the life of the
+    process. The session token and the media keys already travel as files for
+    exactly that reason -- the broker credential gets the same road."""
+    captured: dict[str, list[str]] = {}
+
+    def fake_popen(command: list[str]) -> _FakeProcess:
+        captured["command"] = command
+        return _FakeProcess()
+
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", fake_popen)
+    supervisor = _supervisor(
+        mqtt_host="core-mosquitto",
+        mqtt_username="bridge",
+        mqtt_password="broker-secret",  # noqa: S106 - a fixture value, not a credential
+    )
+    supervisor._start(supervisor._telemetry)
+
+    command = captured["command"]
+    # The password itself must not appear anywhere on the command line.
+    assert "broker-secret" not in command
+    assert "--mqtt-credentials-file" in command
+    assert "--mqtt-username" not in command

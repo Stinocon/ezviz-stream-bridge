@@ -153,9 +153,10 @@ wheels = [
 
 [[package]]
 name = "ezviz-stream-bridge"
-version = "0.1.19"
+version = "0.2.9"
 source = { editable = "." }
 dependencies = [
+    { name = "paho-mqtt" },
     { name = "pyezvizapi" },
 ]
 
@@ -167,6 +168,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "paho-mqtt", specifier = ">=2.1" },
     { name = "pyezvizapi", specifier = ">=1.0.5" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },

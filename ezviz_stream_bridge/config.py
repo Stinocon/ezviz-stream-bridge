@@ -13,7 +13,7 @@ import logging
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from .log import KNOWN_LEVELS
 
@@ -26,7 +26,17 @@ _LOGGER = logging.getLogger(__name__)
 FIRST_PORT = 8558
 LAST_PORT = 8562
 
+# The highest TCP port number. A magic 65535 in a comparison reads as a mystery
+# constant; the name says it is the protocol's ceiling, not a choice.
+LAST_TCP_PORT = 65535
+
 DEFAULT_REGION = "apiieu.ezvizlife.com"
+
+# The telemetry timing defaults, named once and shared by the dataclass, the
+# option parser and the telemetry CLI: a bare 300.0 or 60.0 in each of the three
+# is three copies that drift apart on the first edit.
+TELEMETRY_POLL_INTERVAL_DEFAULT = 300.0
+MOTION_OFF_DELAY_DEFAULT = 60.0
 
 
 class ConfigError(Exception):
@@ -66,6 +76,11 @@ class CameraConfig:
 class BridgeConfig:
     """Everything the supervisor needs for a run."""
 
+    _DEFAULTS: ClassVar[dict[str, float]] = {
+        "telemetry_poll_interval": TELEMETRY_POLL_INTERVAL_DEFAULT,
+        "motion_off_delay": MOTION_OFF_DELAY_DEFAULT,
+    }
+
     username: str
     password: str
     region: str
@@ -87,6 +102,25 @@ class BridgeConfig:
     # the option was not set at all, and the proxy's own default applies: the add-on always
     # writes it because `config.yaml` declares it, but a hand-written options.json need not.
     audio_window: float | None = None
+    # MQTT telemetry. An empty mqtt_host leaves the telemetry off entirely -- the
+    # add-on then only serves video, exactly as before the feature existed. The
+    # broker itself is not this add-on's to run: point it at the Mosquitto add-on
+    # (`core-mosquitto`) or any broker the Home Assistant host can reach.
+    mqtt_host: str = ""
+    mqtt_port: int = 1883
+    mqtt_username: str = ""
+    mqtt_password: str = ""
+    mqtt_discovery_prefix: str = "homeassistant"
+    # Seconds between two status polls of every camera. The push connection brings
+    # alarms in real time; the poll is what keeps battery, switches and the IPs
+    # current, so it can be relaxed. Zero is refused: without a poll there is no
+    # availability either, and a dead telemetry would look alive.
+    telemetry_poll_interval: float = TELEMETRY_POLL_INTERVAL_DEFAULT
+    # Seconds after the last alarm that the motion entity stays on. Sixty matches
+    # the official integration's window, which the door automation's timing is
+    # written against. Zero is refused: a motion sensor that never reads on is not
+    # a configuration, it is a missing one.
+    motion_off_delay: float = MOTION_OFF_DELAY_DEFAULT
     # Optional session-duration overrides. None means the proxy's own default applies; each
     # add-on key remains optional so the defaults have one home.
     first_video_timeout: float | None = None
@@ -164,6 +198,20 @@ class BridgeConfig:
             max_stream_duration=cls._as_seconds(
                 options.get("max_stream_duration"), "max_stream_duration"
             ),
+            mqtt_host=str(options.get("mqtt_host") or "").strip(),
+            mqtt_port=cls._as_port(options.get("mqtt_port"), "mqtt_port"),
+            mqtt_username=str(options.get("mqtt_username") or "").strip(),
+            mqtt_password=str(options.get("mqtt_password") or ""),
+            mqtt_discovery_prefix=str(
+                options.get("mqtt_discovery_prefix") or ""
+            ).strip()
+            or "homeassistant",
+            telemetry_poll_interval=cls._as_positive_seconds(
+                options.get("telemetry_poll_interval"), "telemetry_poll_interval"
+            ),
+            motion_off_delay=cls._as_positive_seconds(
+                options.get("motion_off_delay"), "motion_off_delay"
+            ),
         )
 
     @staticmethod
@@ -186,6 +234,45 @@ class BridgeConfig:
             # a value no operator meant to write.
             raise ConfigError(f"{option} is not a finite number of seconds: {value!r}")
         return seconds
+
+    @classmethod
+    def _as_positive_seconds(cls, value: Any, option: str) -> float:
+        """Read a duration option that must be greater than zero to mean anything.
+
+        Both uses are windows the telemetry is timed against: a poll interval of
+        zero would hammer the cloud, and a motion window of zero would turn the
+        sensor off in the same breath it turns on. An unset option keeps its
+        documented default rather than failing, so an add-on update that adds a
+        knob does not break configurations written before it.
+        """
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return cls._DEFAULTS[option]
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError) as err:
+            raise ConfigError(f"{option} is not a number of seconds: {value!r}") from err
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ConfigError(
+                f"{option} must be a number of seconds greater than zero: {value!r}"
+            )
+        return seconds
+
+    @classmethod
+    def _as_port(cls, value: Any, option: str) -> int:
+        """Read a TCP port, refusing anything outside 1-65535.
+
+        An empty value keeps the default, so only the host needs to be set to turn
+        the telemetry on.
+        """
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return 1883
+        try:
+            port = int(value)
+        except (TypeError, ValueError) as err:
+            raise ConfigError(f"{option} is not a port number: {value!r}") from err
+        if not 1 <= port <= LAST_TCP_PORT:
+            raise ConfigError(f"{option} is outside 1-{LAST_TCP_PORT}: {port}")
+        return port
 
     @staticmethod
     def _as_bool(value: Any) -> bool:

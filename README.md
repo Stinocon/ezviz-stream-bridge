@@ -7,6 +7,12 @@
 Serves the video and audio from an EZVIZ camera as MPEG-TS over HTTP, so go2rtc, Frigate, or
 anything else that speaks FFmpeg can use a camera that offers no RTSP.
 
+Since 0.2.9 it also publishes the camera's *state* to a local MQTT broker: motion from the
+EZVIZ push connection, battery, switches, the last alarm -- as Home Assistant discovery, so
+the official EZVIZ integration is no longer needed for its entities (its camera entity and
+PTZ buttons excepted). The add-on README has the
+[telemetry section](https://github.com/Stinocon/addons/tree/master/ezviz-stream-bridge#mqtt-telemetry-the-cameras-state-without-the-official-integration).
+
 This is the source repository. Installed as a Home Assistant add-on from
 **[Stinocon/addons](https://github.com/Stinocon/addons)**.
 
@@ -246,11 +252,14 @@ ezviz-stream-bridge --options ./options.json --token-file ./ezviz_token.json
 
 Keys a two-factor or encrypted-camera setup adds are left out above too: `mfa_code` (the
 verification code EZVIZ emails when a fresh login asks for one), `decrypt_encrypted_video`
-and `media_key_code`. Three more are optional because their defaults live in the proxy:
-`first_video_timeout` (seconds a session waits for the camera's first video packet, 25 by
-default, `0` waits indefinitely) and `timeout_cooldown` (seconds a new session is withheld after
-a camera timeout, 30 by default, `0` disables it). They are the proxy's `--first-video-timeout`
-and `--timeout-cooldown`, passed through only when set. `max_stream_duration` optionally caps
+and `media_key_code`. The MQTT telemetry keys (`mqtt_host` and friends, empty host = off) are
+documented in the add-on README's telemetry section, which is where the feature lives.
+
+Three more are optional because their defaults live in the proxy: `first_video_timeout`
+(seconds a session waits for the camera's first video packet, 25 by default, `0` waits
+indefinitely) and `timeout_cooldown` (seconds a new session is withheld after a camera
+timeout, 30 by default, `0` disables it). They are the proxy's `--first-video-timeout` and
+`--timeout-cooldown`, passed through only when set. `max_stream_duration` optionally caps
 the lifetime of a shared upstream and closes all its HTTP consumers at once; it defaults to `0`
 (disabled), and consumers that reconnect start a fresh session.
 

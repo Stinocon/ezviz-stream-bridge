@@ -10,6 +10,7 @@ would fill the add-on log and keep waking the camera.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import signal
 import subprocess
@@ -68,9 +69,15 @@ SHUTDOWN_KILL_GRACE = 2.0
 
 @dataclass
 class _Proxy:
-    """State of one camera's proxy process."""
+    """State of one supervised process: a camera's proxy, or the telemetry.
 
-    camera: CameraConfig
+    `camera` is None for the telemetry process, which serves every camera and is
+    started only when an MQTT broker is configured. One bookkeeping type for both
+    because the restart policy is the same: anything that dies comes back with a
+    growing, capped delay.
+    """
+
+    camera: CameraConfig | None
     process: subprocess.Popen[bytes] | None = None
     started_at: float = 0.0
     failures: int = 0
@@ -82,8 +89,13 @@ class _Proxy:
     needs_login: bool = field(default=False, repr=False)
 
     @property
+    def label(self) -> str:
+        """What log lines call this process."""
+        return f"Camera {self.camera.serial}" if self.camera else "Telemetry"
+
+    @property
     def running(self) -> bool:
-        """True while the proxy process is alive."""
+        """True while the process is alive."""
         return self.process is not None and self.process.poll() is None
 
     @property
@@ -97,6 +109,11 @@ class _Proxy:
 # Where the per-camera media keys and the cloud-request guard live, beside the token.
 DEFAULT_MEDIA_KEYS = Path("/data/ezviz_media_keys.json")
 DEFAULT_MEDIA_KEY_GUARD = Path("/data/ezviz_cloud_key_attempts.json")
+# The MQTT broker credentials for the telemetry process, written fresh at each
+# start. A file and not a flag for the same reason the token is a file: a flag is
+# world-readable in the process table, and this credential opens the very topics
+# that control the camera.
+DEFAULT_MQTT_CREDENTIALS = Path("/data/mqtt_credentials.json")
 
 
 class Supervisor:
@@ -118,6 +135,9 @@ class Supervisor:
         self._executable = executable
         self._now = monotonic  # injected so tests do not have to sleep
         self._proxies = [_Proxy(camera=camera) for camera in config.cameras]
+        # One telemetry process when an MQTT broker is configured; None keeps the
+        # add-on exactly where it was for anyone who only wants video.
+        self._telemetry = _Proxy(camera=None) if config.mqtt_host else None
         self._stopping = False
         self._fatal = False
         self._media_keys = media_keys or MediaKeyStore(DEFAULT_MEDIA_KEYS, DEFAULT_MEDIA_KEY_GUARD)
@@ -176,8 +196,11 @@ class Supervisor:
         self._stopping = True
 
     def _reconcile(self) -> None:
-        """Bring every camera back to "a proxy is running", one pass."""
-        for proxy in self._proxies:
+        """Bring every process back to "running", one pass."""
+        supervised = [*self._proxies]
+        if self._telemetry is not None:
+            supervised.append(self._telemetry)
+        for proxy in supervised:
             if proxy.running:
                 continue
 
@@ -189,8 +212,8 @@ class Supervisor:
             if now < proxy.next_attempt_at:
                 if not proxy.logged_wait:
                     _LOGGER.info(
-                        "Camera %s: next attempt in %.0fs.",
-                        proxy.camera.serial,
+                        "%s: next attempt in %.0fs.",
+                        proxy.label,
                         proxy.next_attempt_at - now,
                     )
                     proxy.logged_wait = True
@@ -218,28 +241,27 @@ class Supervisor:
         proxy.next_attempt_at = self._clock() + proxy.backoff
 
         if code == SESSION_REJECTED_EXIT:
-            # Not a crash: the proxy found the session expired and stepped aside, because the
+            # Not a crash: the process found the session expired and stepped aside, because the
             # login it needs is one only this process can do. The next start goes through
-            # `ensure()`, which renews the token or logs in again before the proxy is back --
-            # forced, because a check that succeeded moments ago is exactly the one that
-            # would bless the session the cloud has just refused.
+            # `ensure()`, which renews the token or logs in again before it is back -- forced,
+            # because a check that succeeded moments ago is exactly the one that would bless
+            # the session the cloud has just refused.
             # The accounting stays the same as for any other exit, and that is deliberate: a
-            # proxy that keeps coming back with this code straight after a fresh login is the
+            # process that keeps coming back with this code straight after a fresh login is the
             # one case where hurrying would spend logins, and EZVIZ rate-limits them.
             proxy.needs_login = True
             _LOGGER.warning(
-                "Camera %s: the EZVIZ cloud no longer accepts the session (after %.0fs). "
-                "Renewing it and restarting the proxy in %.0fs.",
-                proxy.camera.serial,
+                "%s: the EZVIZ cloud no longer accepts the session (after %.0fs). "
+                "Renewing it and restarting in %.0fs.",
+                proxy.label,
                 uptime,
                 proxy.backoff,
             )
             return
 
         _LOGGER.warning(
-            "Camera %s: proxy exited with code %s after %.0fs (failure %d). "
-            "Retrying in %.0fs.",
-            proxy.camera.serial,
+            "%s: exited with code %s after %.0fs (failure %d). Retrying in %.0fs.",
+            proxy.label,
             code,
             uptime,
             proxy.failures,
@@ -275,7 +297,7 @@ class Supervisor:
             client.close_session()
 
     def _start(self, proxy: _Proxy) -> None:
-        """Refresh the token if needed, then start this camera's proxy."""
+        """Refresh the token if needed, then start this process."""
         try:
             self._tokens.ensure(force=proxy.needs_login)
             proxy.needs_login = False
@@ -293,13 +315,53 @@ class Supervisor:
             proxy.logged_wait = False
             proxy.next_attempt_at = self._clock() + proxy.backoff
             _LOGGER.error(
-                "Camera %s: cannot get a working EZVIZ session (%s). Retrying in %.0fs.",
-                proxy.camera.serial,
+                "%s: cannot get a working EZVIZ session (%s). Retrying in %.0fs.",
+                proxy.label,
                 err,
                 proxy.backoff,
             )
             return
 
+        command = self._command_for(proxy)
+
+        try:
+            # stdout/stderr are inherited so the process's own messages land in the
+            # add-on log, where the user is already looking, instead of being buffered
+            # here and reprinted with a second timestamp.
+            process = subprocess.Popen(command)  # noqa: S603 - fixed argv, no shell
+        except OSError as err:
+            proxy.failures += 1
+            proxy.logged_wait = False
+            proxy.next_attempt_at = self._clock() + proxy.backoff
+            _LOGGER.error(
+                "%s: could not start it (%s). Retrying in %.0fs.",
+                proxy.label,
+                err,
+                proxy.backoff,
+            )
+            return
+
+        proxy.process = process
+        proxy.started_at = self._clock()
+        proxy.logged_wait = False
+        if proxy.camera is not None:
+            _LOGGER.info(
+                "Camera %s: proxy up on port %d (pid %d).",
+                proxy.camera.serial,
+                proxy.camera.port,
+                process.pid,
+            )
+        else:
+            _LOGGER.info(
+                "Telemetry up, publishing to %s (pid %d).", self._config.mqtt_host, process.pid
+            )
+
+    def _command_for(self, proxy: _Proxy) -> list[str]:
+        """The command line this process is (re)started with."""
+        if proxy.camera is None:
+            return self._telemetry_command()
+
+        camera = proxy.camera
         if self._config.decrypt_encrypted_video:
             # The key is fetched before the proxy starts, and its absence is not fatal:
             # the proxy runs without it and refuses an encrypted stream with a message
@@ -307,12 +369,12 @@ class Supervisor:
             # wrapped for the same reason: a camera whose key cannot be had is not a
             # reason to take the add-on down for every camera it serves.
             try:
-                self._ensure_media_key(proxy.camera)
+                self._ensure_media_key(camera)
             except Exception as err:  # noqa: BLE001 - the reason is logged and survived
                 _LOGGER.error(
                     "Camera %s: fetching its media key failed (%s); its stream refuses "
                     "to play encrypted video until a restart fetches one.",
-                    proxy.camera.serial,
+                    camera.serial,
                     err,
                 )
 
@@ -321,14 +383,14 @@ class Supervisor:
             "-m",
             "ezviz_stream_bridge.proxy",
             "--serial",
-            proxy.camera.serial,
+            camera.serial,
             # 0.0.0.0 because the consumer -- go2rtc in another container -- connects
             # from outside this one. Nothing is published to the LAN unless the user
             # maps the port in the add-on's Network tab.
             "--host",
             "0.0.0.0",  # noqa: S104 - cross-container by design, unmapped by default
             "--port",
-            str(proxy.camera.port),
+            str(camera.port),
             "--token-file",
             str(self._tokens.path),
             "--region",
@@ -359,43 +421,74 @@ class Supervisor:
             # Handed as a file rather than a value so the key stays out of the process
             # table, the same rule the token follows.
             command += ["--media-key-file", str(self._media_keys.path)]
+        return command
 
-        try:
-            # stdout/stderr are inherited so the proxy's own messages land in the
-            # add-on log, where the user is already looking, instead of being buffered
-            # here and reprinted with a second timestamp.
-            process = subprocess.Popen(command)  # noqa: S603 - fixed argv, no shell
-        except OSError as err:
-            proxy.failures += 1
-            proxy.logged_wait = False
-            proxy.next_attempt_at = self._clock() + proxy.backoff
-            _LOGGER.error(
-                "Camera %s: could not start the proxy (%s). Retrying in %.0fs.",
-                proxy.camera.serial,
-                err,
-                proxy.backoff,
-            )
-            return
+    def _telemetry_command(self) -> list[str]:
+        """The telemetry process: one per add-on, serving every configured camera."""
+        command = [
+            self._executable,
+            "-m",
+            "ezviz_stream_bridge.telemetry",
+            "--token-file",
+            str(self._tokens.path),
+            "--region",
+            self._config.region,
+            "--log-level",
+            self._config.log_level,
+            "--mqtt-host",
+            self._config.mqtt_host,
+            "--mqtt-port",
+            str(self._config.mqtt_port),
+            "--discovery-prefix",
+            self._config.mqtt_discovery_prefix,
+            "--poll-interval",
+            f"{self._config.telemetry_poll_interval:g}",
+            "--motion-off-delay",
+            f"{self._config.motion_off_delay:g}",
+        ]
+        for camera in self._config.cameras:
+            command += ["--serial", camera.serial]
+        # Empty credentials are the common case on a broker with no ACLs; the flag
+        # appears only when there is something to authenticate with.
+        if self._config.mqtt_username or self._config.mqtt_password:
+            self._write_mqtt_credentials()
+            command += ["--mqtt-credentials-file", str(DEFAULT_MQTT_CREDENTIALS)]
+        return command
 
-        proxy.process = process
-        proxy.started_at = self._clock()
-        proxy.logged_wait = False
-        _LOGGER.info(
-            "Camera %s: proxy up on port %d (pid %d).",
-            proxy.camera.serial,
-            proxy.camera.port,
-            process.pid,
+    def _write_mqtt_credentials(self) -> None:
+        """Put the broker credentials where the telemetry reads them.
+
+        Written on every telemetry start, so an option change does not need a
+        separate restart to take effect, and never read back from disk into
+        anything the supervisor logs.
+        """
+        payload = json.dumps(
+            {
+                "username": self._config.mqtt_username,
+                "password": self._config.mqtt_password,
+            }
         )
+        try:
+            DEFAULT_MQTT_CREDENTIALS.write_text(payload, encoding="utf-8")
+        except OSError as err:
+            # Not fatal: the telemetry starts without credentials, and its own
+            # error on a broker that wants them is the clearer message.
+            _LOGGER.error(
+                "Could not write the MQTT credentials file (%s); the telemetry will "
+                "connect without them.",
+                err,
+            )
 
     def _shutdown(self) -> None:
         """Stop every proxy, escalating to SIGKILL only if one will not go."""
         # Paired up front so the type is known without an `assert` per loop, and so a
         # process replaced mid-shutdown cannot make the second loop wait on a different
-        # one than the first loop signalled.
+        # one than the first loop signalled. The telemetry process is stopped the same
+        # way as the proxies, so a clean add-on stop also publishes its last will.
         running = [
             (proxy, proxy.process)
-            for proxy in self._proxies
-            if proxy.running and proxy.process is not None
+            for proxy in (*self._proxies, self._telemetry)
+            if proxy is not None and proxy.running and proxy.process is not None
         ]
         if not running:
             return
@@ -411,10 +504,7 @@ class Supervisor:
             try:
                 process.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
-                _LOGGER.warning(
-                    "Camera %s: proxy did not stop in time; killing it.",
-                    proxy.camera.serial,
-                )
+                _LOGGER.warning("%s: did not stop in time; killing it.", proxy.label)
                 process.kill()
                 # Reap it, or the killed child stays a zombie for as long as this
                 # process lives -- which, on a failed shutdown, may be a while.

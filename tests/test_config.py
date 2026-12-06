@@ -301,3 +301,65 @@ def test_camera_problems_are_their_own_error_type() -> None:
     with pytest.raises(ConfigError) as caught:
         BridgeConfig.from_options(_options(audio_window="not a number"))
     assert not isinstance(caught.value, CameraConfigError)
+
+
+def test_telemetry_defaults_to_off_and_documented_defaults() -> None:
+    config = BridgeConfig.from_options(_options())
+
+    assert config.mqtt_host == ""
+    assert config.mqtt_port == 1883
+    assert config.mqtt_username == ""
+    assert config.mqtt_password == ""
+    assert config.mqtt_discovery_prefix == "homeassistant"
+    assert config.telemetry_poll_interval == 300.0
+    assert config.motion_off_delay == 60.0
+
+
+def test_mqtt_options_are_read_when_set() -> None:
+    config = BridgeConfig.from_options(
+        _options(
+            mqtt_host="core-mosquitto",
+            mqtt_port=1884,
+            mqtt_username="bridge",
+            # A fixture value, not a credential: the assertion below only checks
+            # that the option survives the round trip.
+            mqtt_password="broker-secret",  # noqa: S106
+            mqtt_discovery_prefix="hassistant",
+            telemetry_poll_interval=120,
+            motion_off_delay=45,
+        )
+    )
+
+    assert config.mqtt_host == "core-mosquitto"
+    assert config.mqtt_port == 1884
+    assert config.mqtt_username == "bridge"
+    assert config.mqtt_password == "broker-secret"  # noqa: S105 - a fixture value
+    assert config.mqtt_discovery_prefix == "hassistant"
+    assert config.telemetry_poll_interval == 120.0
+    assert config.motion_off_delay == 45.0
+
+
+def test_mqtt_host_is_stripped_of_spaces() -> None:
+    config = BridgeConfig.from_options(_options(mqtt_host="  core-mosquitto  "))
+
+    assert config.mqtt_host == "core-mosquitto"
+
+
+@pytest.mark.parametrize("port", [0, -1, 65536, "not-a-port"])
+def test_an_unusable_mqtt_port_is_rejected(port: object) -> None:
+    with pytest.raises(ConfigError, match="mqtt_port"):
+        BridgeConfig.from_options(_options(mqtt_host="core-mosquitto", mqtt_port=port))
+
+
+@pytest.mark.parametrize("value", [0, -5, "soon"])
+def test_a_bad_telemetry_poll_interval_is_rejected(value: object) -> None:
+    with pytest.raises(ConfigError, match="telemetry_poll_interval"):
+        BridgeConfig.from_options(
+            _options(mqtt_host="core-mosquitto", telemetry_poll_interval=value)
+        )
+
+
+@pytest.mark.parametrize("value", [0, -5, "soon"])
+def test_a_bad_motion_off_delay_is_rejected(value: object) -> None:
+    with pytest.raises(ConfigError, match="motion_off_delay"):
+        BridgeConfig.from_options(_options(mqtt_host="core-mosquitto", motion_off_delay=value))
