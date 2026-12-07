@@ -158,6 +158,67 @@ def test_a_push_lights_motion_immediately() -> None:
     assert recorder.topics()["ezviz/BE9999999/motion"] == "ON"
 
 
+def test_start_clears_the_retired_sensor_discovery() -> None:
+    # 0.2.14 replaces the last-alarm-picture sensor with an image entity. The old
+    # discovery config is retained on the broker, and a retained config that
+    # nothing owns anymore keeps a broken sensor alive in Home Assistant.
+    telemetry, recorder, _, _ = _telemetry()
+
+    telemetry.start()
+
+    retired = [
+        message
+        for message in recorder.messages
+        if message.topic == "homeassistant/sensor/ezviz_BE9999999_last_alarm_pic/config"
+    ]
+    assert len(retired) == 1
+    assert retired[0].payload == ""
+    assert retired[0].retain
+
+
+def test_the_alarm_picture_is_published_only_when_the_alarm_changes() -> None:
+    """The cloud re-signs the alarm picture URL on every read, so the URL is never
+    twice the same even when the picture is. Publishing it per poll would have the
+    image entity re-download the same picture every interval; the alarm time is
+    the identity of the picture, so that is what decides a new publication."""
+    status = _status()
+    status["last_alarm_time"] = "2026-01-02 03:04:05"
+    status["last_alarm_pic"] = "https://example.test/signed-1.jpg"
+    telemetry, recorder, client, clock = _telemetry(statuses={"BE9999999": status})
+
+    telemetry.start()
+    first = [
+        message
+        for message in recorder.messages
+        if message.topic == "ezviz/BE9999999/last_alarm_pic"
+    ]
+    assert [message.payload for message in first] == ["https://example.test/signed-1.jpg"]
+
+    # Same alarm, freshly signed URL: the picture is not new, nothing is published.
+    recorder.messages.clear()
+    client.statuses["BE9999999"]["last_alarm_pic"] = "https://example.test/signed-2.jpg"
+    clock.advance(300.0)
+    telemetry.tick()
+    assert not [
+        message
+        for message in recorder.messages
+        if message.topic == "ezviz/BE9999999/last_alarm_pic"
+    ]
+
+    # A new alarm time: the new picture is published once.
+    client.statuses["BE9999999"]["last_alarm_time"] = "2026-01-02 05:06:07"
+    client.statuses["BE9999999"]["last_alarm_pic"] = "https://example.test/signed-3.jpg"
+    recorder.messages.clear()
+    clock.advance(300.0)
+    telemetry.tick()
+    published = [
+        message.payload
+        for message in recorder.messages
+        if message.topic == "ezviz/BE9999999/last_alarm_pic"
+    ]
+    assert published == ["https://example.test/signed-3.jpg"]
+
+
 def test_a_push_for_another_camera_is_ignored() -> None:
     telemetry, recorder, _, _ = _telemetry()
     telemetry.start()
@@ -340,15 +401,14 @@ def test_the_poll_returns_on_its_interval() -> None:
     recorder.messages.clear()
     clock.advance(1)
     telemetry.tick()
-    assert any(
-        message.topic == "ezviz/BE9999999/battery_level" for message in recorder.messages
-    )
+    assert any(message.topic == "ezviz/BE9999999/battery_level" for message in recorder.messages)
 
 
 def test_push_health_check_reads_the_underlying_paho_client() -> None:
     """pyezvizapi's MQTTClient has no `is_connected` of its own: the live connection
     is its `mqtt_client` attribute, which is None until `connect()` builds it. The
     health check must read through both, or the loop's first pass crashes."""
+
     class _Live:
         mqtt_client = type("Paho", (), {"is_connected": staticmethod(lambda: True)})
 
@@ -583,9 +643,7 @@ class FakeTime:
         self.now += 1.0
 
 
-def _loop(
-    push: ScriptedPush, monkeypatch: pytest.MonkeyPatch
-) -> tuple[int, FakeBroker]:
+def _loop(push: ScriptedPush, monkeypatch: pytest.MonkeyPatch) -> tuple[int, FakeBroker]:
     telemetry, _, _, _ = _telemetry()
     broker = FakeBroker()
     monkeypatch.setattr(telemetry_module, "time", FakeTime())
@@ -738,9 +796,7 @@ def test_an_alarm_older_than_the_off_delay_is_not_armed_by_the_poll() -> None:
     to publish. The poll must not arm it as fresh -- the fallback anchor exists
     for a camera that does not report the age, not for an age this
     configuration considers over."""
-    telemetry, recorder, client, clock = _telemetry(
-        poll_interval=90.0, motion_off_delay=30.0
-    )
+    telemetry, recorder, client, clock = _telemetry(poll_interval=90.0, motion_off_delay=30.0)
     telemetry.start()
     client.statuses["BE9999999"]["Motion_Trigger"] = True
     client.statuses["BE9999999"]["Seconds_Last_Trigger"] = 45.0

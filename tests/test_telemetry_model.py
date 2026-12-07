@@ -19,6 +19,7 @@ from ezviz_stream_bridge.telemetry_model import (
     availability_message,
     discovery_messages,
     motion_should_be_off,
+    retired_discovery_messages,
     sound_mode_command,
     state_messages,
     switch_command,
@@ -64,11 +65,7 @@ def _by_topic(messages: list[Published]) -> dict[str, Published]:
 
 def _discovered(messages: list[Published], suffix: str) -> dict[str, Any]:
     """The parsed discovery payload of one entity, looked up by its config topic."""
-    found = [
-        json.loads(message.payload)
-        for message in messages
-        if message.topic.endswith(suffix)
-    ]
+    found = [json.loads(message.payload) for message in messages if message.topic.endswith(suffix)]
     assert len(found) == 1, f"expected exactly one {suffix} discovery message"
     return found[0]
 
@@ -240,3 +237,54 @@ def test_states_publish_renamed_entities_under_their_entity_names() -> None:
     assert by_topic["ezviz/BE9999999/update_available"] == "OFF"
     assert by_topic["ezviz/BE9999999/pir_status"] == "0"
     assert by_topic["ezviz/BE9999999/firmware_version"] == "V1.4.6"
+
+
+def test_discovery_last_alarm_pic_is_an_image_entity_pointing_at_the_url() -> None:
+    """The alarm picture URL is 300+ signed characters: as a sensor state it exceeds
+    HA's 255-character limit and the entity sits on "unknown" forever, logging two
+    warnings per poll. As an image entity the URL is a pointer HA fetches itself,
+    and the payload never becomes a state."""
+    messages = discovery_messages(_status())
+
+    pic = _discovered(messages, "image/ezviz_BE9999999_last_alarm_pic/config")
+    assert pic["name"] == "Last alarm picture"
+    assert pic["unique_id"] == "ezviz_BE9999999_last_alarm_pic"
+    assert pic["url_topic"] == "ezviz/BE9999999/last_alarm_pic"
+    assert pic["url_template"] == "{{ value }}"
+    assert [a["topic"] for a in pic["availability"]] == [
+        "ezviz/bridge/availability",
+        "ezviz/BE9999999/availability",
+    ]
+    assert "state_topic" not in pic
+    assert _by_topic(messages)["homeassistant/image/ezviz_BE9999999_last_alarm_pic/config"].retain
+    # The sensor this replaces must not be discovered alongside the image.
+    assert not [
+        m for m in messages if m.topic.endswith("sensor/ezviz_BE9999999_last_alarm_pic/config")
+    ]
+
+
+def test_state_publishes_the_alarm_picture_url_when_the_alarm_is_new() -> None:
+    by_topic = {
+        m.topic: m.payload
+        for m in state_messages(_status(), motion_active=False, alarm_pic_new=True)
+    }
+
+    assert by_topic["ezviz/BE9999999/last_alarm_pic"] == "https://example.test/pic.jpg"
+
+
+def test_state_skips_the_alarm_picture_when_the_alarm_is_unchanged() -> None:
+    # The cloud re-signs the URL on every read -- the picture is the same, the URL
+    # never is. Republishing it per poll would have the image entity re-download
+    # the same picture every thirty seconds.
+    messages = state_messages(_status(), motion_active=False, alarm_pic_new=False)
+
+    assert not [m for m in messages if m.topic.endswith("last_alarm_pic")]
+
+
+def test_retired_sensor_discovery_is_cleared_with_an_empty_retained_message() -> None:
+    messages = retired_discovery_messages("BE9999999")
+
+    assert len(messages) == 1
+    assert messages[0].topic == "homeassistant/sensor/ezviz_BE9999999_last_alarm_pic/config"
+    assert messages[0].payload == ""
+    assert messages[0].retain

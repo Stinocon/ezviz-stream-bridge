@@ -65,6 +65,7 @@ from .telemetry_model import (
     availability_message,
     discovery_messages,
     motion_should_be_off,
+    retired_discovery_messages,
     sound_mode_command,
     state_messages,
     switch_command,
@@ -145,6 +146,10 @@ class Telemetry:
         # Serial -> monotonic time of its last alarm. Presence in the mapping is
         # "the motion window is open"; the value is what expiry compares against.
         self._last_alert_at: dict[str, float] = {}
+        # Serial -> the alarm time whose picture was last published. The cloud
+        # re-signs the picture URL on every read, so the URL can't tell a new
+        # picture from a re-signed old one; the alarm time can.
+        self._published_alarm_time: dict[str, str] = {}
         self._next_poll_at = 0.0
         self._last_push_poll_at = -PUSH_POLL_DEBOUNCE
         self._poll_soon = False
@@ -152,7 +157,12 @@ class Telemetry:
         self._commands: queue.Queue[tuple[str, Callable[[CloudCameras], Any]]] = queue.Queue()
 
     def start(self) -> None:
-        """Poll every camera once, so the broker has something to say at once."""
+        """Retire discovery this bridge no longer owns, then poll every camera once,
+        so the broker has something to say at once."""
+        for serial in sorted(self.serials):
+            self._publish(
+                retired_discovery_messages(serial, discovery_prefix=self._discovery_prefix)
+            )
         self._poll_all()
 
     def on_push(self, decoded: Mapping[str, Any]) -> None:
@@ -316,10 +326,22 @@ class Telemetry:
             elif age <= self._motion_off_delay:
                 self._last_alert_at[serial] = self._now() - age
                 motion_active = True
+        # The alarm picture is published only when its alarm is new; see
+        # `state_messages` for why the URL itself can't decide that.
+        alarm_time = status.get("last_alarm_time")
+        alarm_pic_new = alarm_time is not None and alarm_time != self._published_alarm_time.get(
+            serial
+        )
+        if alarm_pic_new:
+            self._published_alarm_time[serial] = str(alarm_time)
         self._publish(
             discovery_messages(status, discovery_prefix=self._discovery_prefix)
         )
-        self._publish(state_messages(status, motion_active=motion_active))
+        self._publish(
+            state_messages(
+                status, motion_active=motion_active, alarm_pic_new=alarm_pic_new
+            )
+        )
         self._publish([availability_message(serial, online=True)])
 
 
