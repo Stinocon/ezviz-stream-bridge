@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from pyezvizapi.exceptions import PyEzvizError
-from pyezvizapi.stream import rtp_payload
+from pyezvizapi.streaming.cloud.protocol import rtp_payload
 
 from .rtp import (
     AAC_LC_16K_MONO,

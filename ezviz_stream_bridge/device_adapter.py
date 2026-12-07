@@ -11,9 +11,9 @@ from __future__ import annotations
 import logging
 from typing import Any, Protocol
 
-from pyezvizapi.camera import EzvizCamera
 from pyezvizapi.constants import DeviceSwitchType
-from pyezvizapi.device_factory import camera_status
+from pyezvizapi.devices.camera import EzvizCamera
+from pyezvizapi.devices.factory import camera_status
 
 _LOGGER = logging.getLogger(__name__)
 

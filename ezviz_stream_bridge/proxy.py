@@ -49,7 +49,12 @@ from . import __version__
 from .hub import StreamHub, Subscription
 from .log import configure_logging, level_for
 from .session import DEFAULT_AUDIO_WINDOW, DEFAULT_FIRST_VIDEO_TIMEOUT, CloudSession
-from .token import SESSION_REJECTED_EXIT, read_token_file, session_rejected
+from .token import (
+    SESSION_REJECTED_EXIT,
+    read_token_file,
+    session_rejected,
+    stored_feature_code,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -611,7 +616,7 @@ def _load_client(token_file: Path, region: str) -> EzvizClient:
             f"No usable EZVIZ token in {token_file}. The supervisor is expected to "
             "establish one before starting the proxy."
         )
-    return EzvizClient(token=token, url=region)
+    return EzvizClient(token=token, url=region, feature_code=stored_feature_code(token))
 
 
 def _finite_seconds(text: str) -> float:

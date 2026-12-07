@@ -30,7 +30,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from pyezvizapi.exceptions import PyEzvizError
-from pyezvizapi.stream import rtp_payload
+from pyezvizapi.streaming.cloud.protocol import rtp_payload
 
 H264 = "h264"
 HEVC = "hevc"

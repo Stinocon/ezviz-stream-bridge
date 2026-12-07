@@ -8,22 +8,29 @@ smoke test exercises against a real broker.
 
 from __future__ import annotations
 
+import json
+import logging
 import signal
+import stat
+from pathlib import Path
 from typing import Any
 
 import pytest
 from pyezvizapi.constants import DeviceSwitchType
-from pyezvizapi.exceptions import EzvizAuthTokenExpired
+from pyezvizapi.exceptions import (
+    EzvizAuthTokenExpired,
+    EzvizPushFatalError,
+    PyEzvizError,
+)
 
 import ezviz_stream_bridge.telemetry as telemetry_module
 from ezviz_stream_bridge.telemetry import (
     PUSH_DOWN_EXIT_AFTER,
-    PUSH_REREGISTER_SETTLE,
     Telemetry,
+    _connect_push,
     _push_connected,
     _push_health,
-    _push_recovery,
-    _reregister_push,
+    _TokenSaver,
     parse_command_topic,
 )
 from ezviz_stream_bridge.telemetry_model import (
@@ -367,39 +374,33 @@ def test_the_poll_returns_on_its_interval() -> None:
     assert any(message.topic == "ezviz/BE9999999/battery_level" for message in recorder.messages)
 
 
-def test_push_health_check_reads_the_underlying_paho_client() -> None:
-    """pyezvizapi's MQTTClient has no `is_connected` of its own: the live connection
-    is its `mqtt_client` attribute, which is None until `connect()` builds it. The
-    health check must read through both, or the loop's first pass crashes."""
+def test_push_health_reads_the_worker_diagnostics() -> None:
+    """pyezvizapi 2.x exposes no socket handle: the channel-99 worker owns the
+    connection, and its `get_push_diagnostics()` is the one health source. The
+    "connected" state is synthesized -- true only while a negotiated session is
+    ready -- so a worker still negotiating answers "connecting", which is
+    presence, not an outage. Reading anything else (an attribute, a paho
+    client) is what 1.0.5 did; 2.x has neither."""
 
-    class _Live:
-        mqtt_client = type("Paho", (), {"is_connected": staticmethod(lambda: True)})
-
-    class _Dead:
-        mqtt_client = type("Paho", (), {"is_connected": staticmethod(lambda: False)})
-
-    class _NotBuilt:
-        mqtt_client = None
-
-    assert _push_connected(_Live()) is True
-    assert _push_connected(_Dead()) is False
-    assert _push_connected(_NotBuilt()) is False
-    assert _push_connected(object()) is False
+    assert _push_connected({"state": "connected"}) is True
+    assert _push_connected({"state": "connecting"}) is False
+    assert _push_connected({"state": "retry_wait"}) is False
+    assert _push_connected({"state": "idle"}) is False
+    assert _push_connected({}) is False
 
 
-def test_push_health_tolerates_the_servers_60s_cut() -> None:
-    """The EZVIZ push server closes the connection about every keepalive (60 s),
-    and the loop re-registers at every cut -- a reconnected session does not
-    deliver. The health decision stays separate from the recovery: a drop
-    starts a clock, a recovery anywhere resets it, and only a drop that STAYS
-    down past the grace window -- every re-registration attempt failing -- is a
-    death worth a process restart for."""
+def test_push_health_tolerates_the_workers_own_retry_rhythm() -> None:
+    """The channel-99 worker reconnects cuts by itself, one attempt every 30
+    seconds. The health decision stays a clock: a drop starts it, a recovery
+    anywhere resets it, and only a drop that STAYS down past the grace window
+    -- every one of the worker's own attempts failing -- is a death worth a
+    process restart for."""
     # Healthy: no clock, no exit.
     assert _push_health(connected=True, down_since=None, now=1000.0) == (None, False)
     assert _push_health(connected=True, down_since=900.0, now=1000.0) == (None, False)
 
-    # First sight of a drop: the clock starts, but no exit -- the reconnect is
-    # usually a second away.
+    # First sight of a drop: the clock starts, but no exit -- the worker is
+    # already retrying on its own.
     assert _push_health(connected=False, down_since=None, now=1000.0) == (1000.0, False)
 
     # Still down inside the window: the clock keeps running, no exit.
@@ -408,8 +409,7 @@ def test_push_health_tolerates_the_servers_60s_cut() -> None:
     assert exit_now is False
 
     # Down past the window: exit, so the supervisor restarts a process whose
-    # registration or socket is genuinely gone (the library's own stop() on a
-    # malformed payload never reconnects).
+    # worker has failed every one of its own attempts.
     _, exit_now = _push_health(
         connected=False, down_since=1000.0, now=1000.0 + PUSH_DOWN_EXIT_AFTER
     )
@@ -420,157 +420,81 @@ def test_push_health_tolerates_the_servers_60s_cut() -> None:
 
 
 class FakePush:
-    """The thin protocol the loop needs from pyezvizapi's push client."""
+    """The thin protocol the loop needs from pyezvizapi 2.x's channel-99
+    client: a fatal-error probe, a diagnostics view, a stop."""
 
     def __init__(
         self,
         *,
+        state: str = "connected",
+        last_error_type: str | None = None,
+        transient_failures: int = 3,
+        fatal_error: Exception | None = None,
         stop_error: Exception | None = None,
-        connect_error: Exception | None = None,
     ) -> None:
         self.calls: list[str] = []
+        self._state = state
+        self._last_error_type = last_error_type
+        self._transient_failures = transient_failures
+        self._fatal_error = fatal_error
         self._stop_error = stop_error
-        self._connect_error = connect_error
+
+    def raise_if_failed(self) -> None:
+        if self._fatal_error is not None:
+            raise self._fatal_error
+
+    def get_push_diagnostics(self) -> dict[str, Any]:
+        return {
+            "state": self._state,
+            "worker_alive": True,
+            "retry_delay_seconds": 30,
+            "attempts": 1,
+            "transient_failures": self._transient_failures,
+            "last_error_type": self._last_error_type,
+            "fatal_error_type": None,
+            "session": None,
+        }
 
     def stop(self) -> None:
         self.calls.append("stop")
         if self._stop_error is not None:
             raise self._stop_error
 
-    def connect(self) -> None:
-        self.calls.append("connect")
-        if self._connect_error is not None:
-            raise self._connect_error
-
-
-def test_reregister_push_renews_the_registration() -> None:
-    """A cut session is recovered with a full stop-and-register cycle, not a
-    wait for paho's reconnect: the channel has not delivered on this account in
-    any state tried (Finding 13), but the session is kept freshly registered
-    and healthy for the day it does, and only a fresh registration recovers
-    the library's own stop() on a payload it cannot decode."""
-    push = FakePush()
-
-    _reregister_push(push)
-
-    assert push.calls == ["stop", "connect"]
-
-
-def test_reregister_push_tolerates_a_stop_that_hangs_up() -> None:
-    """The server has usually already cut the session when the loop notices, and
-    its stop endpoint hangs up mid-request. The stop must still run -- it joins
-    the old paho loop thread and unregisters the old registration server-side --
-    but its failure cannot block the re-registration."""
-    push = FakePush(stop_error=RuntimeError("Remote end closed connection without response"))
-
-    _reregister_push(push)
-
-    assert push.calls == ["stop", "connect"]
-
-
-def test_reregister_push_lets_connect_failures_reach_the_loop() -> None:
-    """A failed re-registration is the loop's decision (retry inside the grace
-    window, exit past it, fresh login on a rejected session), so the exception
-    travels up untouched. pyezvizapi 1.0.5 itself raises the auth errors from
-    the status poll rather than the push calls; the recovery treats both the
-    same, and this pins the contract it answers to."""
-    push = FakePush(connect_error=ValueError("Could not register to EZVIZ mqtt server"))
-
-    with pytest.raises(ValueError, match="Could not register"):
-        _reregister_push(push)
-
-    assert push.calls == ["stop", "connect"]
-
-
-def test_push_recovery_waits_out_a_fresh_attempts_settle_window() -> None:
-    """A re-registration attempt's connection comes up asynchronously; a second
-    attempt inside the settle window would tear down the very session the first
-    one is still building."""
-    push = FakePush()
-
-    settle, exit_code = _push_recovery(push, now=1000.0, settle_until=1005.0)
-
-    assert push.calls == []
-    assert settle == 1005.0
-    assert exit_code is None
-
-
-def test_push_recovery_reregisters_once_per_settle_window() -> None:
-    push = FakePush()
-
-    settle, exit_code = _push_recovery(push, now=1000.0, settle_until=0.0)
-
-    assert push.calls == ["stop", "connect"]
-    assert settle == 1000.0 + PUSH_REREGISTER_SETTLE
-    assert exit_code is None
-
-
-def test_push_recovery_retries_a_failed_attempt_on_the_same_rhythm() -> None:
-    push = FakePush(connect_error=RuntimeError("push server unreachable"))
-
-    settle, exit_code = _push_recovery(push, now=1000.0, settle_until=0.0)
-
-    assert push.calls == ["stop", "connect"]
-    assert settle == 1000.0 + PUSH_REREGISTER_SETTLE
-    assert exit_code is None
-
-
-def test_push_recovery_demands_a_fresh_login_on_a_rejected_session() -> None:
-    push = FakePush(connect_error=EzvizAuthTokenExpired())
-
-    settle, exit_code = _push_recovery(push, now=1000.0, settle_until=0.0)
-
-    assert push.calls == ["stop", "connect"]
-    assert exit_code == SESSION_REJECTED_EXIT
-
-
-class _PahoView:
-    """What `_push_connected` reads through: the scripted answer, one per look."""
-
-    def __init__(self, owner: ScriptedPush) -> None:
-        self._owner = owner
-
-    def is_connected(self) -> bool:
-        return self._owner._answer()
-
 
 class ScriptedPush:
-    """A push whose connection answers from a script, one answer per read; an
-    answer already popped is sticky until the script or a connect() overrides
-    it. `signal_after_reads` raises SIGTERM on that read, so the loop's own
-    signal handling is what stops it -- no test reaches around the loop."""
+    """A channel-99 push whose diagnostics answer from a script, one dict per
+    read; an answer already popped is sticky until the script overrides it.
+    `signal_after_reads` raises SIGTERM on that read, so the loop's own signal
+    handling is what stops it -- no test reaches around the loop. The calls
+    list records the lifecycles the loop must NOT drive (there is no connect:
+    the worker owns the connection), so `stop` in it means the shutdown
+    goodbye and nothing else."""
 
     def __init__(
         self,
-        script: list[bool],
+        script: list[dict[str, Any]],
         *,
-        connect_error: Exception | None = None,
         signal_after_reads: int | None = None,
     ) -> None:
-        self._script = list(script)
-        self._up = False
+        self._script = [dict(answer) for answer in script]
+        self._sticky: dict[str, Any] = {"state": "connected"}
         self._reads = 0
-        self._connect_error = connect_error
         self._signal_after_reads = signal_after_reads
         self.calls: list[str] = []
-        self.mqtt_client = _PahoView(self)
 
-    def _answer(self) -> bool:
+    def raise_if_failed(self) -> None:
+        pass  # never fatal in the scripted tests
+
+    def get_push_diagnostics(self) -> dict[str, Any]:
         if self._script:
-            self._up = self._script.pop(0)
+            self._sticky = self._script.pop(0)
         self._reads += 1
         if self._signal_after_reads is not None and self._reads >= self._signal_after_reads:
             signal.raise_signal(signal.SIGTERM)
-        return self._up
+        return dict(self._sticky)
 
     def stop(self) -> None:
         self.calls.append("stop")
-
-    def connect(self) -> None:
-        self.calls.append("connect")
-        if self._connect_error is not None:
-            raise self._connect_error
-        self._up = True
 
 
 class FakeBroker:
@@ -614,82 +538,303 @@ def _loop(push: ScriptedPush, monkeypatch: pytest.MonkeyPatch) -> tuple[int, Fak
     return exit_code, broker
 
 
-def test_the_loop_reregisters_at_every_cut_and_survives_it(
+def test_the_loop_survives_a_cut_the_worker_heals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The behavior the whole change exists for, at the loop level: a cut is
-    answered with a stop-and-register, and a fresh registration is served."""
-    push = ScriptedPush(script=[True, False], signal_after_reads=4)
+    """The behavior the whole change exists for, at the loop level: a drop is
+    the channel-99 worker's to heal. The loop re-registers nothing and makes
+    no cloud calls of its own -- only the shutdown goodbye, after the signal."""
+    push = ScriptedPush(
+        script=[{"state": "retry_wait"}, {"state": "connected"}], signal_after_reads=4
+    )
 
     exit_code, broker = _loop(push, monkeypatch)
 
-    # The recovery pair, then the shutdown goodbye the loop owes the server.
-    assert push.calls == ["stop", "connect", "stop"]
+    assert push.calls == ["stop"]
     assert exit_code == 0
     assert broker.stopped is True
     assert broker.published["ezviz/BE9999999/availability"] == OFFLINE
     assert broker.published[BRIDGE_AVAILABILITY_TOPIC] == OFFLINE
 
 
-def test_the_loop_keps_reregistering_until_the_grace_window_runs_out(
+def test_the_loop_exits_for_a_restart_when_the_worker_goes_fatal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A push that reconnects at the MQTT level but never carries alarms again
-    is a death: the loop keeps retrying on the settle rhythm and then asks the
-    supervisor for a restart, rather than running silent forever."""
-    push = ScriptedPush(script=[False] * 400)
+    """A fatal worker error is sticky: pyezvizapi never clears it, and the same
+    client cannot start another worker -- so the loop does not try. The exit
+    asks the supervisor for the process restart, which builds a fresh client."""
+    push = FakePush(state="retry_wait", fatal_error=EzvizPushFatalError("registration refused"))
 
     exit_code, _ = _loop(push, monkeypatch)
 
     assert exit_code == 1
-    # Twelve attempts on the settle rhythm (a cut every 10 s inside the 120 s
-    # window), then the shutdown goodbye.
-    assert push.calls == ["stop", "connect"] * 12 + ["stop"]
 
 
-def test_the_loop_exits_for_a_fresh_login_when_the_session_is_rejected(
+def test_the_loop_demands_a_fresh_login_when_the_worker_sees_an_expired_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A rejected session is not retryable: the re-registration hands the loop
-    the exit code that makes the supervisor renew the token."""
-    push = ScriptedPush(script=[False], connect_error=EzvizAuthTokenExpired())
+    """pyezvizapi treats an expired token inside the worker as a transient,
+    retried every 30 seconds forever and silently -- it never reaches the
+    fatal path. The loop reads the diagnostics' last error and answers with
+    the exit code that makes the supervisor renew the token: waiting would
+    mean a push that never comes back on its own."""
+    push = FakePush(state="retry_wait", last_error_type="EzvizAuthTokenExpired")
 
     exit_code, _ = _loop(push, monkeypatch)
 
     assert exit_code == SESSION_REJECTED_EXIT
-    assert push.calls == ["stop", "connect", "stop"]
 
 
-def test_the_loop_stops_launching_attempts_once_a_stop_is_asked_for(
+def test_a_stale_expired_field_from_a_connected_era_exits_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A stop signal during an outage must not buy another blocking round of
-    cloud calls: the shutdown path outranks the recovery."""
-    push = ScriptedPush(script=[False] * 400, signal_after_reads=3)
+    """The worker's `last_error_type` is sticky: it keeps the name of the last
+    failure even after a reconnect. A benign cut after a healthy era -- with
+    the old field still in place and no new failure behind it -- must not be
+    read as an expired session: two logins would be spent on a reconnect the
+    worker was doing anyway."""
+    push = ScriptedPush(
+        script=[
+            {"state": "connected", "transient_failures": 5},
+            {
+                "state": "retry_wait",
+                "transient_failures": 5,
+                "last_error_type": "EzvizAuthTokenExpired",
+            },
+        ],
+        signal_after_reads=4,
+    )
 
     exit_code, _ = _loop(push, monkeypatch)
 
     assert exit_code == 0
-    # One attempt before the signal, none after it, then the shutdown goodbye.
-    assert push.calls == ["stop", "connect", "stop"]
+
+
+def test_a_new_expired_failure_after_a_connected_era_still_exits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stale-field immunity must not swallow the real thing: a failure
+    count that has moved past the last connected pass IS a new expired-token
+    rejection, and the exit code still hands the fresh login to the
+    supervisor."""
+    push = ScriptedPush(
+        script=[
+            {"state": "connected", "transient_failures": 5},
+            {
+                "state": "retry_wait",
+                "transient_failures": 6,
+                "last_error_type": "EzvizAuthTokenExpired",
+            },
+        ]
+    )
+
+    exit_code, _ = _loop(push, monkeypatch)
+
+    assert exit_code == SESSION_REJECTED_EXIT
+
+
+def test_the_loop_restarts_a_push_that_never_reconnects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker that keeps answering retry_wait has failed every one of its
+    own attempts; past the grace window the loop asks the supervisor for a
+    restart rather than running silent forever."""
+    push = FakePush(state="retry_wait")
+
+    exit_code, _ = _loop(push, monkeypatch)
+
+    assert exit_code == 1
+
+
+def test_the_loop_treats_negotiation_as_presence_not_an_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker's "connected" state is synthesized: during LBS negotiation it
+    answers "connecting", which can last seconds. The grace window absorbs
+    that -- a restart inside the state would tear down the very session the
+    worker is still building."""
+    push = ScriptedPush(
+        script=[{"state": "connecting"}, {"state": "connected"}], signal_after_reads=5
+    )
+
+    exit_code, _ = _loop(push, monkeypatch)
+
+    assert exit_code == 0
+
+
+def test_the_loop_answers_a_stop_signal_during_an_outage_without_touching_push(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stop signal during an outage must not buy another blocking round of
+    cloud calls. The loop makes no push calls of its own anymore -- the signal
+    is answered within one tick, and the only stop on the wire is the shutdown
+    goodbye."""
+    push = ScriptedPush(script=[{"state": "retry_wait"}] * 400, signal_after_reads=3)
+
+    exit_code, _ = _loop(push, monkeypatch)
+
+    assert exit_code == 0
+    assert push.calls == ["stop"]
 
 
 def test_a_push_stop_that_hangs_up_on_shutdown_does_not_eat_the_exit_code(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The exit code is the supervisor's contract; the goodbye to the push
-    server is not -- it has usually already cut us off."""
-    push = ScriptedPush(script=[False], connect_error=EzvizAuthTokenExpired())
-    push.stop = None  # type: ignore[method-assign]
-    hung_up = push
-    hung_up.stop = lambda: (_ for _ in ()).throw(RuntimeError("Remote end closed"))  # type: ignore[method-assign]
+    server is not -- the worker join can time out while a negotiation is in
+    flight, and that must not rewrite what the process exits with."""
+    push = FakePush(state="retry_wait", last_error_type="EzvizAuthTokenExpired")
+    push.stop = lambda: (_ for _ in ()).throw(TimeoutError("worker still stopping"))  # type: ignore[method-assign]
 
-    exit_code, _ = _loop(hung_up, monkeypatch)
+    exit_code, _ = _loop(push, monkeypatch)
 
     assert exit_code == SESSION_REJECTED_EXIT
-    # Only the connect was recorded: every stop raised, and neither the
-    # recovery nor the shutdown let that change the exit code.
-    assert hung_up.calls == ["connect"]
+
+
+def test_the_loop_demands_a_fresh_login_when_a_fatal_is_a_dead_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """pyezvizapi reports a push session the cloud stopped accepting as a
+    FATAL worker error ('Channel-99 session expired; reauthentication
+    required', or a 401/403 chained under it). Restarting the process on the
+    same dead token would loop; the exit code asks the supervisor for the
+    fresh login instead."""
+    push = FakePush(
+        state="retry_wait",
+        fatal_error=EzvizPushFatalError(
+            "Channel-99 session expired; reauthentication required"
+        ),
+    )
+
+    exit_code, _ = _loop(push, monkeypatch)
+
+    assert exit_code == SESSION_REJECTED_EXIT
+
+
+def test_a_chained_http_401_fatal_is_read_the_same_way(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The session-expiry fatal also arrives as an HTTP error chained under
+    the push error; the same session_rejected rule the poll uses has to read
+    it, or the loop would restart on a dead token instead of re-logging in."""
+
+    class _Refused:
+        status_code = 401
+
+    chained = PyEzvizError("Could not register to EZVIZ mqtt server")
+    chained.response = _Refused()  # type: ignore[attr-defined]
+    fatal = EzvizPushFatalError("push registration refused")
+    fatal.__cause__ = chained
+
+    push = FakePush(state="retry_wait", fatal_error=fatal)
+
+    exit_code, _ = _loop(push, monkeypatch)
+
+    assert exit_code == SESSION_REJECTED_EXIT
+
+
+def test_the_loop_runs_without_a_push_when_the_token_is_not_migrated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A token that never migrated to channel-99 is not a reason to die over:
+    the poll carries the motion, a warning said so at start-up, and the next
+    login migrates. Dying here would spend a login per restart cycle on a
+    token the cloud is still accepting."""
+    telemetry, _, _, _ = _telemetry()
+    broker = FakeBroker()
+    monkeypatch.setattr(telemetry_module, "time", FakeTime())
+    ticks = {"count": 0}
+    real_tick = telemetry.tick
+
+    def tick_and_stop() -> None:
+        ticks["count"] += 1
+        if ticks["count"] >= 3:
+            signal.raise_signal(signal.SIGTERM)
+        real_tick()
+
+    monkeypatch.setattr(telemetry, "tick", tick_and_stop)
+
+    exit_code = telemetry_module._run_until_stopped(telemetry, broker, None)
+
+    assert exit_code == 0
+    assert broker.stopped is True
+    assert ticks["count"] == 3
+
+
+def test_a_start_up_negotiation_is_not_logged_as_a_drop(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The first tick runs before the worker has ever connected: a start-up
+    still negotiating its first session is not a drop, and a log without the
+    drop line must still mean the connection held."""
+    push = ScriptedPush(
+        script=[{"state": "connecting"}, {"state": "connected"}], signal_after_reads=5
+    )
+
+    with caplog.at_level(logging.WARNING):
+        exit_code, _ = _loop(push, monkeypatch)
+
+    assert exit_code == 0
+    assert not [message for message in caplog.messages if "dropped" in message]
+
+
+def test_a_drop_after_a_connected_era_is_logged_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A connection that was up and then was not is the one drop worth a line;
+    a worker that heals it must not produce another."""
+    push = ScriptedPush(
+        script=[
+            {"state": "connected"},
+            {"state": "retry_wait"},
+            {"state": "connected"},
+        ],
+        signal_after_reads=5,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        exit_code, _ = _loop(push, monkeypatch)
+
+    assert exit_code == 0
+    drops = [message for message in caplog.messages if "dropped" in message]
+    assert len(drops) == 1
+
+
+def test_the_push_connection_is_degraded_not_fatal_on_an_unmigrated_token() -> None:
+    """connect() on a token without the channel-99 profile raises the same
+    expired-token class a dead session does -- but here it means 'not
+    migrated', and the poll (whose own rejected session exits properly) is
+    the session's authority. The push degrades to absent, the process lives."""
+
+    class _Legacy:
+        def get_mqtt_client(self, on_message_callback: object) -> object:
+            raise EzvizAuthTokenExpired(
+                "Legacy push registration is no longer supported"
+            )
+
+    telemetry, _, _, _ = _telemetry()
+
+    assert _connect_push(_Legacy(), telemetry) is None  # type: ignore[arg-type]
+
+
+def test_the_push_connection_still_exits_on_a_real_wiring_failure() -> None:
+    """Anything but the unmigrated-token class is a start-up failure the
+    supervisor should see as one: a wiring bug (the persistence callback the
+    worker requires) is not survivable, and running silently without push
+    would hide it."""
+
+    class _Unwired:
+        def get_mqtt_client(self, on_message_callback: object) -> object:
+            raise PyEzvizError(
+                "Channel-99 requires on_token_updated to durably save the token"
+            )
+
+    telemetry, _, _, _ = _telemetry()
+
+    with pytest.raises(SystemExit) as caught:
+        _connect_push(_Unwired(), telemetry)  # type: ignore[arg-type]
+
+    assert caught.value.code == 1
 
 
 def test_the_poll_arms_motion_on_the_alarm_anchored_window() -> None:
@@ -767,3 +912,36 @@ def test_an_alarm_older_than_the_off_delay_is_not_armed_by_the_poll() -> None:
     telemetry.tick()
 
     assert recorder.topics()["ezviz/BE9999999/motion"] == OFF
+
+
+# -- persisting the tokens the push worker renews -------------------------------------------------
+
+
+def test_the_token_saver_persists_renewals_and_skips_identical_ones(tmp_path) -> None:
+    """The channel-99 worker hands over a full token on every rotation, and
+    the saver runs on the worker's thread under the client's token lock: an
+    unchanged snapshot must not pay for a second write, a changed one must
+    reach the file owner-only and atomically."""
+    path: Path = tmp_path / "token.json"
+    saver = _TokenSaver(path)
+    first = {"session_id": "one", "rf_session_id": "rf"}
+
+    saver(first)
+    saver(dict(first))  # identical: skipped
+    saver({"session_id": "two", "rf_session_id": "rf"})
+
+    stored = json.loads(path.read_text())
+    assert stored["session_id"] == "two"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_the_token_saver_never_raises_to_the_worker(tmp_path) -> None:
+    """pyezvizapi turns a raising persistence callback into a fatal push
+    failure. A write that cannot complete is logged and swallowed instead:
+    the worker's in-memory token stays valid, and the cost of one missed
+    write is a fresh login after the next restart, not a dead push."""
+    blocker: Path = tmp_path / "blocker"
+    blocker.write_text("in the way")
+    saver = _TokenSaver(blocker / "token.json")
+
+    saver({"session_id": "one"})  # must not raise

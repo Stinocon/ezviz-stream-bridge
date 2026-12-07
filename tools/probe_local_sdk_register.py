@@ -38,9 +38,9 @@ import socket
 import time
 from typing import Any
 
-from pyezvizapi.cas import CasDeviceSession, EzvizCAS
 from pyezvizapi.client import EzvizClient
-from pyezvizapi.local_stream import open_local_sdk_stream_from_client
+from pyezvizapi.cloud.cas import CasDeviceSession, EzvizCAS
+from pyezvizapi.streaming.local.session import open_local_sdk_stream_from_client
 
 COMMAND_PORT = 9010
 STREAM_PORT = 9020

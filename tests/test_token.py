@@ -17,6 +17,7 @@ from pyezvizapi.exceptions import (
     DeviceException,
     EzvizAuthTokenExpired,
     EzvizAuthVerificationCode,
+    EzvizLoginError,
     HTTPError,
     PyEzvizError,
 )
@@ -30,6 +31,7 @@ from ezviz_stream_bridge.token import (
     UserActionRequiredError,
     _http_status,
     session_rejected,
+    stored_feature_code,
 )
 
 
@@ -184,9 +186,27 @@ class _Client:
     plain_login_error: BaseException | None = None
     code_login_error: BaseException | None = None
     sessions_closed = 0
+    # What the channel-99 migration saw, and what it answers with.
+    channel99_calls: tuple[int | None, ...] = ()
+    channel99_error: BaseException | None = None
+    # What a successful login ends up holding: a migrated account's login
+    # keeps the push profile, an unmigrated one never has one.
+    login_token: dict | None = None
+    # Every construction, with the installation identity it was given.
+    constructions: tuple[dict, ...] = ()
 
-    def __init__(self, *args: object, token: dict | None = None, url: str = "") -> None:
+    def __init__(
+        self,
+        *args: object,
+        token: dict | None = None,
+        url: str = "",
+        feature_code: str | None = None,
+    ) -> None:
         self._token = dict(token or {})
+        type(self).constructions = (
+            *type(self).constructions,
+            {"args": args, "feature_code": feature_code},
+        )
 
     def get_device_infos(self) -> dict:
         if type(self).fail_with is not None:
@@ -201,7 +221,31 @@ class _Client:
         error = type(self).plain_login_error if sms_code is None else type(self).code_login_error
         if error is not None:
             raise error
-        self._token = {"session_id": "from-login", "rf_session_id": "rf"}
+        self._token = dict(
+            type(self).login_token or {"session_id": "from-login", "rf_session_id": "rf"}
+        )
+
+    def enable_channel99(self, sms_code: int | None = None) -> dict:
+        type(self).channel99_calls = (*type(self).channel99_calls, sms_code)
+        # The real one rewrites the client's token for the profile BEFORE its
+        # own login: while that login runs (and when it fails) the client holds
+        # a half-migrated token with its session nulled -- and the store must
+        # not be the one to write it. The fake behaves the same, or the
+        # migration-failure tests would pin the fake instead of the contract.
+        self._token = {
+            "push_profile": "android-channel99",
+            "session_id": None,
+            "rf_session_id": None,
+        }
+        if type(self).channel99_error is not None:
+            raise type(self).channel99_error
+        # Its own login succeeded: a fresh session under the new profile.
+        migrated = dict(
+            type(self).login_token or {"session_id": "from-login", "rf_session_id": "rf"}
+        )
+        migrated["push_profile"] = "android-channel99"
+        self._token = migrated
+        return dict(self._token)
 
     def close_session(self) -> None:
         type(self).sessions_closed += 1
@@ -369,8 +413,14 @@ def test_a_configured_code_goes_straight_into_the_login(
 def test_a_refused_code_names_the_option_and_the_way_out(
     tmp_path: Path, client: type[_Client]
 ) -> None:
+    """pyezvizapi 2.x answers a wrong or expired code with the same exception
+    as a missing one, and only the `reason` tells them apart -- the message
+    must too, because retrying a refused code cannot work while waiting for a
+    new one can."""
     client.fail_with = EzvizAuthTokenExpired()
-    client.code_login_error = PyEzvizError("The MFA code is invalid, please try again.")
+    client.code_login_error = EzvizAuthVerificationCode(
+        "The MFA code is incorrect.", reason="verification_incorrect", code=1011
+    )
     store = _mfa_store(tmp_path / "ezviz_token.json", mfa_code="123456")
     _dead_token(store.path)
 
@@ -410,19 +460,35 @@ def test_a_leftover_code_is_sent_but_does_not_block_the_login(
 @pytest.mark.parametrize(
     ("refusal", "match"),
     [
-        (PyEzvizError("Incorrect Password."), "refused the configured password"),
-        (PyEzvizError("Incorrect Username."), "does not know the configured username"),
-        (PyEzvizError("The user is locked."), "locked"),
+        (
+            EzvizLoginError("Incorrect Password.", reason="incorrect_password", code=1014),
+            "refused the configured credentials",
+        ),
+        (
+            EzvizLoginError("Incorrect Username.", reason="incorrect_username", code=1013),
+            "does not know the configured username",
+        ),
+        (
+            EzvizLoginError(
+                "Login temporarily locked; wait before retrying.",
+                reason="account_locked",
+                code=1400,
+                lock_minutes=15,
+            ),
+            "temporarily locked.*about 15 minutes",
+        ),
     ],
 )
 def test_a_refused_credential_stops_the_addon_instead_of_retrying(
-    tmp_path: Path, client: type[_Client], refusal: PyEzvizError, match: str
+    tmp_path: Path, client: type[_Client], refusal: EzvizLoginError, match: str
 ) -> None:
     """A wrong password or a locked account does not become right by waiting.
 
     The retry loop used to spend one login per backoff step on it -- the very
     rate-limiting the token store warns about, and a path that can deepen an
     account lock. These stop the add-on, like a missing verification code does.
+    2.x carries the meaning as `reason` instead of a sentence to match on, and
+    the lock says how long in `lock_minutes`.
     """
     client.fail_with = EzvizAuthTokenExpired()
     client.plain_login_error = refusal
@@ -435,6 +501,216 @@ def test_a_refused_credential_stops_the_addon_instead_of_retrying(
     # The supervisor stops on the shared base, not on each subtype by name.
     assert isinstance(caught.value, UserActionRequiredError)
     assert client.logins == 1
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "verification_attempts_exceeded",
+        "terminal_limit",
+        "region_selection_required",
+        "clock_incorrect",
+    ],
+)
+def test_any_other_actionable_login_failure_stops_the_addon_and_names_the_reason(
+    tmp_path: Path, client: type[_Client], reason: str
+) -> None:
+    """Everything else in 2.x's login table is the user's to fix, and
+    pyezvizapi's own rule for these is "recovery is caller-owned; never
+    blindly retry". The add-on stops, and the message names the reason so the
+    log says what to fix."""
+    client.fail_with = EzvizAuthTokenExpired()
+    client.plain_login_error = EzvizLoginError("Login refused.", reason=reason)
+    store = _mfa_store(tmp_path / "ezviz_token.json")
+    _dead_token(store.path)
+
+    with pytest.raises(UserActionRequiredError, match=reason):
+        store.ensure()
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["public_key_refresh_required", "verification_rate_limited"],
+)
+def test_the_failures_the_library_marks_retryable_are_retried(
+    tmp_path: Path, client: type[_Client], reason: str
+) -> None:
+    """The two reasons the 2.x table itself marks as retryable: a stale login
+    key, fixed by the next attempt's fresh key fetch, and a verification rate
+    limit, fixed by waiting. The supervisor's capped backoff is that retry --
+    stopping would spend nothing and fix nothing the user can touch."""
+    client.fail_with = EzvizAuthTokenExpired()
+    client.plain_login_error = EzvizLoginError("Login refused.", reason=reason)
+    store = _mfa_store(tmp_path / "ezviz_token.json")
+    _dead_token(store.path)
+
+    with pytest.raises(RuntimeError, match=reason):
+        store.ensure()
+
+
+def test_a_captcha_challenge_stops_the_addon_and_names_the_way_out(
+    tmp_path: Path, client: type[_Client]
+) -> None:
+    """The v6 login can demand image verification, and this add-on cannot
+    answer a CAPTCHA. Stopping is the honest state; the message says what
+    clears it."""
+    client.fail_with = EzvizAuthTokenExpired()
+    client.plain_login_error = EzvizLoginError(
+        "Image verification required; fetch a CAPTCHA and submit the human answer.",
+        reason="captcha_required",
+        code=1015,
+    )
+    store = _mfa_store(tmp_path / "ezviz_token.json")
+    _dead_token(store.path)
+
+    with pytest.raises(UserActionRequiredError, match="image verification"):
+        store.ensure()
+
+
+def test_the_legacy_refusal_sentences_still_stop_the_addon(
+    tmp_path: Path, client: type[_Client]
+) -> None:
+    """1.0.5 answered these as plain errors with fixed sentences; the fallback
+    stays for any 2.x path that still raises its own wording."""
+    client.fail_with = EzvizAuthTokenExpired()
+    client.plain_login_error = PyEzvizError("Incorrect Password.")
+    store = _mfa_store(tmp_path / "ezviz_token.json")
+    _dead_token(store.path)
+
+    with pytest.raises(CredentialsRejectedError, match="refused the configured password"):
+        store.ensure()
+
+
+# -- the channel-99 migration --------------------------------------------------------------------
+
+
+def test_a_fresh_login_migrates_to_the_channel99_push_profile(
+    tmp_path: Path, client: type[_Client]
+) -> None:
+    """pyezvizapi 2.x serves push only through channel-99, and the push client
+    refuses a token that never migrated. The migration rides the login the
+    dead token already cost -- never a login of its own -- and the stored
+    token leaves with the profile."""
+    client.fail_with = EzvizAuthTokenExpired()
+    store = _mfa_store(tmp_path / "ezviz_token.json", mfa_code="123456")
+    _dead_token(store.path)
+
+    store.ensure()
+
+    assert client.channel99_calls == (123456,)
+    assert json.loads(store.path.read_text())["push_profile"] == "android-channel99"
+
+
+def test_an_already_migrated_token_is_not_migrated_again(
+    tmp_path: Path, client: type[_Client]
+) -> None:
+    """`enable_channel99` degrades to a plain login on a token that already
+    carries the profile -- a second login spent for nothing. The store checks
+    the token first and skips it."""
+    client.fail_with = EzvizAuthTokenExpired()
+    client.login_token = {
+        "session_id": "from-login",
+        "rf_session_id": "rf",
+        "push_profile": "android-channel99",
+    }
+    store = _mfa_store(tmp_path / "ezviz_token.json")
+    store.path.write_text(
+        json.dumps(
+            {"session_id": "old", "rf_session_id": "rf", "push_profile": "android-channel99"}
+        )
+    )
+
+    store.ensure()
+
+    assert client.logins == 1
+    assert client.channel99_calls == ()
+
+
+def test_a_migration_that_needs_its_own_code_costs_neither_the_login_nor_the_video(
+    tmp_path: Path, client: type[_Client]
+) -> None:
+    """The migration performs its own login, and an account protected by
+    two-factor wants a code for it that the login has already spent. The
+    failure is a warning, not a stop: the plain token is stored, video and the
+    motion poll run on it, and the next login -- with the new code in the
+    option -- finishes the migration."""
+    client.fail_with = EzvizAuthTokenExpired()
+    client.channel99_error = EzvizAuthVerificationCode("MFA enabled on account.")
+    store = _mfa_store(tmp_path / "ezviz_token.json")
+    _dead_token(store.path)
+
+    store.ensure()
+
+    stored = json.loads(store.path.read_text())
+    assert stored["session_id"] == "from-login"
+    assert "push_profile" not in stored
+
+
+def test_a_migration_the_account_refuses_is_survived_the_same_way(
+    tmp_path: Path, client: type[_Client]
+) -> None:
+    """Any other migration failure -- an account or region without channel-99,
+    a terminal limit -- is the same trade: push is best-effort, and the plain
+    token must still reach the file."""
+    client.fail_with = EzvizAuthTokenExpired()
+    client.channel99_error = EzvizLoginError(
+        "Terminal limit reached.", reason="terminal_limit", code=1069
+    )
+    store = _mfa_store(tmp_path / "ezviz_token.json")
+    _dead_token(store.path)
+
+    store.ensure()
+
+    stored = json.loads(store.path.read_text())
+    assert stored["session_id"] == "from-login"
+    assert "push_profile" not in stored
+
+
+# -- the installation identity -------------------------------------------------------------------
+
+
+def test_the_stored_identity_is_passed_only_in_the_shape_the_library_accepts() -> None:
+    """pyezvizapi raises on an explicit feature_code that is not 32 lowercase
+    hex characters, so a corrupt value must travel as None: a broken file must
+    not take the client down with it, and a 1.0.5 token (no identity at all)
+    must not grow one. Case damage is normalised instead -- the library writes
+    lowercase, so upper-cased hex is file damage, not a new terminal."""
+    assert stored_feature_code({"feature_code": "ab" * 16}) == "ab" * 16
+    assert stored_feature_code({"feature_code": "AB" * 16}) == "ab" * 16
+    assert stored_feature_code({"feature_code": "not-a-code"}) is None
+    assert stored_feature_code({"feature_code": None}) is None
+    assert stored_feature_code({}) is None
+
+
+def test_a_stored_installation_identity_rides_along_to_the_new_login(
+    tmp_path: Path, client: type[_Client]
+) -> None:
+    """pyezvizapi derives its default identity from this host's MAC -- new
+    every process here, new every container recreation in the add-on -- and
+    EZVIZ counts identities as terminals: a fresh one per login would register
+    a new terminal each time the token dies. The stored identity travels to
+    the credential login instead."""
+    client.fail_with = EzvizAuthTokenExpired()
+    store = _mfa_store(tmp_path / "ezviz_token.json")
+    store.path.write_text(
+        json.dumps({"session_id": "old", "rf_session_id": "rf", "feature_code": "cd" * 16})
+    )
+
+    store.ensure()
+
+    assert client.constructions[-1]["feature_code"] == "cd" * 16
+
+
+def test_a_login_without_a_stored_identity_passes_none(
+    tmp_path: Path, client: type[_Client]
+) -> None:
+    client.fail_with = EzvizAuthTokenExpired()
+    store = _mfa_store(tmp_path / "ezviz_token.json")
+    _dead_token(store.path)
+
+    store.ensure()
+
+    assert client.constructions[-1]["feature_code"] is None
 
 
 def test_a_check_that_just_succeeded_covers_the_next_proxy_start(

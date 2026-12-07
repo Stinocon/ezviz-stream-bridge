@@ -19,9 +19,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from itertools import count
 from pathlib import Path
 from typing import Any
 
@@ -29,11 +31,41 @@ from pyezvizapi.client import EzvizClient
 from pyezvizapi.exceptions import (
     EzvizAuthTokenExpired,
     EzvizAuthVerificationCode,
+    EzvizLoginError,
     HTTPError,
     PyEzvizError,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# One number per write, so concurrent writers never share a temporary name.
+_WRITE_COUNTER = count()
+
+# The installation identity pyezvizapi validates: 32 lowercase hexadecimal
+# characters. Anything else must travel as None, never as a broken argument.
+_FEATURE_CODE_SHAPE = re.compile(r"[0-9a-f]{32}")
+
+
+def stored_feature_code(token: Mapping[str, Any]) -> str | None:
+    """The installation identity out of a stored token, when it is one.
+
+    A channel-99 token is validated against this identity at every client
+    construction, and pyezvizapi raises on an explicit value that is not 32
+    lowercase hex characters -- so anything that is not exactly that shape
+    must travel as None: a 1.0.5 token carries no identity at all, and a
+    corrupt value must not take the client down with it.
+    """
+    code = token.get("feature_code")
+    if not isinstance(code, str):
+        return None
+    # The library writes lowercase; anything the file did to the case is file
+    # damage, not a new terminal -- normalising keeps the identity (and with
+    # it the channel-99 session) instead of silently switching to the
+    # host-MAC default.
+    code = code.lower()
+    if _FEATURE_CODE_SHAPE.fullmatch(code):
+        return code
+    return None
 
 
 def write_owner_only(path: Path, text: str) -> None:
@@ -41,15 +73,17 @@ def write_owner_only(path: Path, text: str) -> None:
 
     Owner-only and atomically: the mode belongs to the open, so the credential
     never exists with the umask's default permissions -- not even for the
-    moment between the write and a chmod. O_EXCL after the unlink means a
+    moment between the write and a chmod. The temporary name is unique per
+    write, so the two writers this file has (the supervisor on a fresh login,
+    the telemetry's push worker on a renewal) cannot collide on it: a fixed
+    name would have one of them O_EXCL-refuse behind the other's back, and a
     symlink planted at the tmp path fails the open instead of being written
-    through, and the rename means a crash mid-write cannot leave a corrupt file
+    through. The rename means a crash mid-write cannot leave a corrupt file
     behind. The chmod afterwards normalizes what a restrictive umask may have
     stripped from the mode.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.unlink(missing_ok=True)
+    temporary = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}.{next(_WRITE_COUNTER)}")
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     owned = False
     try:
@@ -57,9 +91,9 @@ def write_owner_only(path: Path, text: str) -> None:
             owned = True  # from here the with owns the descriptor
             handle.write(text)
     except BaseException:
-        # A partial write must not leave a tmp behind (the next write would
-        # O_EXCL refuse to reuse it) nor leak the descriptor if fdopen itself
-        # failed.
+        # A partial write must not leave a tmp behind (the next write's O_EXCL
+        # would refuse to reuse it, and one per failure would pile up) nor leak
+        # the descriptor if fdopen itself failed.
         if not owned:
             os.close(descriptor)
         temporary.unlink(missing_ok=True)
@@ -108,6 +142,54 @@ class CredentialsRejectedError(UserActionRequiredError):
     account has to be unlocked first. A retry loop would spend logins and can deepen
     the lock, so the add-on stops and says what to fix.
     """
+
+
+def _login_action_required(err: EzvizLoginError) -> UserActionRequiredError | None:
+    """Translate a 2.x login failure into the error the supervisor answers to.
+
+    pyezvizapi 2.x raises `EzvizLoginError` with a stable `reason`; the sentence
+    is display wording and can change, so the reason is what this reads.
+    Returns the error that must stop the add-on, or None when the failure is
+    one the library itself marks as retryable -- the caller retries those with
+    the supervisor's capped backoff.
+    """
+    reason = getattr(err, "reason", "")
+    if reason in ("public_key_refresh_required", "verification_rate_limited"):
+        # The two reasons the library itself marks as retryable: a stale login
+        # key, fixed by the next attempt's fresh key fetch, and a verification
+        # request rate limit, fixed by waiting. Stopping would spend nothing
+        # and fix nothing the user can touch.
+        return None
+    if reason == "incorrect_username":
+        return CredentialsRejectedError(
+            "the EZVIZ cloud does not know the configured username: fix it in the "
+            "add-on's username option and restart."
+        )
+    if reason in ("incorrect_password", "incorrect_credentials"):
+        return CredentialsRejectedError(
+            "the EZVIZ cloud refused the configured credentials: fix them in the "
+            "add-on's username/password options and restart."
+        )
+    if reason == "account_locked":
+        minutes = getattr(err, "lock_minutes", None)
+        when = f" (about {minutes} minutes)" if isinstance(minutes, int) else ""
+        return CredentialsRejectedError(
+            f"the EZVIZ account is temporarily locked{when}: a login now would be "
+            "refused and can deepen the lock. Wait, then restart the add-on."
+        )
+    if reason in ("captcha_required", "captcha_incorrect"):
+        return UserActionRequiredError(
+            "the EZVIZ cloud is asking for image verification at login: this add-on "
+            "cannot answer a CAPTCHA. Log in to the EZVIZ app once from this network "
+            "to clear the challenge, then restart the add-on."
+        )
+    # Everything else the 2.x login table names is the user's to fix -- a
+    # terminal limit, a region not selected, a clock correction, a verification
+    # attempt limit -- and retrying spends the logins EZVIZ rate-limits.
+    return UserActionRequiredError(
+        f"the EZVIZ cloud refused the login ({reason}): {err}. Fix what it "
+        "describes and restart the add-on."
+    )
 
 
 # Only these mean "this session is no longer valid". Every other HTTP status is the
@@ -272,7 +354,9 @@ class TokenStore:
         it again on its own, and once the cloud retires the refresh session they used, the
         ones that came second would fail for a reason the file no longer shows.
         """
-        client = EzvizClient(token=dict(token), url=self._region)
+        client = EzvizClient(
+            token=dict(token), url=self._region, feature_code=stored_feature_code(token)
+        )
         try:
             return self._works_with_client(token, client)
         finally:
@@ -330,7 +414,15 @@ class TokenStore:
 
     def _login(self) -> None:
         """Log in with the configured credentials and store the new token."""
-        client = EzvizClient(self._username, self._password, self._region)
+        # The installation identity of the token being replaced rides along:
+        # pyezvizapi derives a default from this host's MAC, which changes with
+        # every process here and every container recreation in the add-on --
+        # and EZVIZ counts identities as terminals, so a fresh one per login
+        # would register a new terminal each time the token dies.
+        identity = stored_feature_code(self._load() or {})
+        client = EzvizClient(
+            self._username, self._password, self._region, feature_code=identity
+        )
         try:
             self._login_with_client(client)
         finally:
@@ -352,27 +444,46 @@ class TokenStore:
                 "account emailed you in the add-on's mfa_code option, or clear the "
                 "option if this account does not use two-factor."
             ) from err
+        self._attempt_login(client, sms_code)
+
+        # The migration can fail on a client whose token it has already
+        # rewritten for the channel-99 profile (pyezvizapi mutates it before
+        # its login, and a failed migration leaves the session nulled) -- so
+        # the plain token is snapshotted first, and what lands in the file is
+        # the plain one unless the migration succeeded. A token is either
+        # usable for everything or replaced; never written half-migrated.
+        plain = client.export_token()
+        migrated = self._migrate_channel99(client, sms_code)
+        self._write(client.export_token() if migrated else plain)
+        if code:
+            _LOGGER.info(
+                "Logged in to EZVIZ with the verification code: clear the mfa_code "
+                "option now."
+            )
+        else:
+            _LOGGER.info("Logged in to EZVIZ.")
+
+    def _attempt_login(self, client: EzvizClient, sms_code: int | None) -> None:
+        """The login itself, with every failure translated into its policy."""
         try:
             if sms_code is None:
                 client.login()
             else:
                 client.login(sms_code=sms_code)
         except EzvizAuthVerificationCode as err:
-            raise MfaRequiredError(
-                "the EZVIZ account asked for a verification code, and EZVIZ has "
-                "emailed one. Put it in the add-on's mfa_code option and restart; "
-                "clear the option once the login has succeeded, so an old code is "
-                "never tried again."
-            ) from err
+            raise self._verification_code_required(err) from err
+        except EzvizLoginError as err:
+            # 2.x carries the failure's meaning as `reason` instead of a
+            # sentence to match on. The reason decides between "the user must
+            # fix something" (stop, honestly failed) and a retry the library
+            # itself says can work.
+            action = _login_action_required(err)
+            if action is not None:
+                raise action from err
+            raise RuntimeError(f"EZVIZ login failed ({err.reason}): {err}") from err
         except PyEzvizError as err:
-            # pyezvizapi answers a refused code with this one plain error, and it is
-            # the only shape that says "the code, not the account or the network".
-            if "MFA code is invalid" in str(err):
-                raise MfaRequiredError(
-                    "the verification code in mfa_code was refused: it is wrong, it "
-                    "has expired, or this account does not use two-factor. Clear the "
-                    "option and restart to have EZVIZ email a fresh one."
-                ) from err
+            # 1.0.5 answered these as plain errors with fixed sentences; kept
+            # as a fallback for any 2.x path that still raises its own wording.
             if "Incorrect Password" in str(err):
                 raise CredentialsRejectedError(
                     "the EZVIZ cloud refused the configured password: fix it in the "
@@ -383,21 +494,74 @@ class TokenStore:
                     "the EZVIZ cloud does not know the configured username: fix it "
                     "in the add-on's username option and restart."
                 ) from err
-            if "The user is locked" in str(err):
-                raise CredentialsRejectedError(
-                    "the EZVIZ account is locked: unlock it with EZVIZ (the app or "
-                    "their support) before the add-on can log in again."
-                ) from err
             raise RuntimeError(f"EZVIZ login failed: {err}") from err
 
-        self._write(client.export_token())
-        if code:
-            _LOGGER.info(
-                "Logged in to EZVIZ with the verification code: clear the mfa_code "
-                "option now."
+    @staticmethod
+    def _verification_code_required(err: EzvizAuthVerificationCode) -> MfaRequiredError:
+        """The message that fits why the account asked for a code."""
+        if err.reason in ("verification_incorrect", "verification_expired"):
+            # The configured code was tried and the cloud refused it:
+            # trying it again cannot work, and the user must replace it.
+            return MfaRequiredError(
+                "the verification code in mfa_code was refused: it is wrong, it "
+                "has expired, or this account does not use two-factor. Clear the "
+                "option and restart to have EZVIZ email a fresh one."
+            )
+        if err.reason == "verification_required":
+            return MfaRequiredError(
+                "the EZVIZ account asked for a verification code, and EZVIZ has "
+                "emailed one. Put it in the add-on's mfa_code option and restart; "
+                "clear the option once the login has succeeded, so an old code is "
+                "never tried again."
+            )
+        # The remaining verification reasons are not a code in an email:
+        # the account wants the user to verify in the EZVIZ app first.
+        return MfaRequiredError(
+            f"the EZVIZ account asked for verification ({err.reason}): complete "
+            "what it asks in the EZVIZ app, or put the code the account sent you "
+            "in the add-on's mfa_code option, then restart."
+        )
+
+    def _migrate_channel99(self, client: EzvizClient, sms_code: int | None) -> bool:
+        """Migrate this fresh login to the channel-99 push profile, best-effort.
+
+        pyezvizapi 2.x serves push only through channel-99, and the push client
+        refuses a token that never migrated -- but the poll keeps the motion
+        working either way, so a migration the account will not complete must
+        not cost the video. It runs only inside a login (enable_channel99
+        requires the credentials and performs its own), which is also the
+        anti-spam guard: migrations cost logins, and logins happen only when a
+        token dies. Returns whether the token now carries the profile; the
+        caller keeps the plain snapshot when it does not, because the failed
+        migration leaves the client's token half-migrated (its session nulled)
+        and writing that would store a token nothing can use.
+        """
+        token = client.export_token()
+        if not isinstance(token, dict) or token.get("push_profile"):
+            # Nothing to migrate, or a token that already carries the profile.
+            return True
+        try:
+            client.enable_channel99(sms_code=sms_code)
+        except EzvizAuthVerificationCode:
+            # The login's code was spent: the migration performs its own login,
+            # and the account wants a code for it. The next login (with the new
+            # code in the option) finishes the migration.
+            _LOGGER.warning(
+                "The channel-99 push migration needs its own verification code, "
+                "and EZVIZ has sent one: put it in the add-on's mfa_code option and "
+                "restart to finish the migration. Video and the motion poll are "
+                "unaffected until then."
+            )
+        except Exception as err:  # noqa: BLE001 - push is best-effort, video outranks it
+            _LOGGER.warning(
+                "The channel-99 push migration failed (%s): it will be retried at the "
+                "next login. Video and the motion poll are unaffected.",
+                err,
             )
         else:
-            _LOGGER.info("Logged in to EZVIZ.")
+            _LOGGER.info("Migrated the EZVIZ login to the channel-99 push profile.")
+            return True
+        return False
 
     def _write(self, token: dict[str, Any]) -> None:
         """Write the token so a crash mid-write cannot leave a corrupt file."""

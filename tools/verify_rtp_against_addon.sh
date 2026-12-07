@@ -42,7 +42,7 @@ import time
 
 sys.path.insert(0, "/src")
 
-from pyezvizapi.stream import VtmChannel  # noqa: E402
+from pyezvizapi.streaming.cloud.protocol import VtmChannel  # noqa: E402
 
 from ezviz_stream_bridge import session as session_module  # noqa: E402
 from ezviz_stream_bridge.rtp import (  # noqa: E402
@@ -599,5 +599,5 @@ docker run --rm \
     bash -lc 'apt-get update -qq >/dev/null 2>&1 \
         && apt-get install -y -qq ffmpeg python3-venv >/dev/null 2>&1 \
         && python3 -m venv /tmp/venv \
-        && /tmp/venv/bin/pip install -q "pyezvizapi==1.0.5.0" \
+        && /tmp/venv/bin/pip install -q "pyezvizapi==2.9.1" \
         && /tmp/venv/bin/python /verify.py'

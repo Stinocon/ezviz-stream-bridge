@@ -33,9 +33,9 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import Any, BinaryIO
 
-from pyezvizapi.cloud_stream import open_cloud_stream
 from pyezvizapi.exceptions import PyEzvizError
-from pyezvizapi.stream import VtmChannel, rtp_payload
+from pyezvizapi.streaming.cloud.bootstrap import open_cloud_stream
+from pyezvizapi.streaming.cloud.protocol import VtmChannel, rtp_payload
 
 from . import parameter_cache
 from .decrypt import NalBodyDecryptor, PsVideoDecryptor, decrypt_ps

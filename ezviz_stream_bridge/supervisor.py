@@ -31,6 +31,7 @@ from .token import (
     TokenStore,
     UserActionRequiredError,
     read_token_file,
+    stored_feature_code,
     write_owner_only,
 )
 
@@ -291,7 +292,11 @@ class Supervisor:
                 serial,
             )
             return
-        client = EzvizClient(token=dict(token), url=self._config.region)
+        client = EzvizClient(
+            token=dict(token),
+            url=self._config.region,
+            feature_code=stored_feature_code(token),
+        )
         try:
             self._media_keys.ensure(client, serial, code=self._config.media_key_code or None)
         finally:

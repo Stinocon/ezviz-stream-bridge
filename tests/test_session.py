@@ -26,7 +26,7 @@ from typing import Any
 import pytest
 from Crypto.Cipher import AES
 from pyezvizapi.exceptions import PyEzvizError
-from pyezvizapi.stream import VtmChannel
+from pyezvizapi.streaming.cloud.protocol import VtmChannel
 
 from ezviz_stream_bridge import parameter_cache
 from ezviz_stream_bridge import pipes as pipes_module

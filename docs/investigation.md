@@ -499,17 +499,19 @@ the restart loop's startup polls, and the corrected conclusion is simpler: on th
 push channel has not delivered a single alarm in any state tried. Whether the server never
 routes to this app key, drops the subscription at the cut, or expires the registration
 server-side was not pinned down — every variant of "the client is the problem" that could be
-tried from the client side has been. The telemetry still re-registers at every cut (the
-connection is kept registered and healthy for the day the channel starts working), but since
-0.2.12 the motion entity is armed by the status poll: the status carries `Motion_Trigger`, the
-same sixty-second-fresh signal the official integration's sensor always ran on.
+tried from the client side has been. Since 0.3.0 the push runs on upstream's channel-99 worker
+(the re-registering loop this section watched is gone with the 1.0.5 client it belonged to),
+and whether that channel delivers on this account is the one question the migration can still
+answer — but since 0.2.12 the motion entity is armed by the status poll regardless: the status
+carries `Motion_Trigger`, the same sixty-second-fresh signal the official integration's sensor
+always ran on.
 
 **Why nobody noticed before.** The official Home Assistant integration never used this channel:
 its `Motion_Trigger` binary sensor comes from the 30-second status poll — which is also why
 "motion via poll" is not a compromise but a return to the mechanism the door automation was
 timed against for years. Upstream pyezvizapi 2.x replaced the whole push mechanism with its
-"channel-99"; migrating to it is the future work that could make the push real, recorded here
-so the next session does not re-derive it.
+"channel-99"; 0.3.0 migrated the bridge onto it, so whether this channel delivers on this
+account is now a live question the next alarm can answer.
 
 ## Control-plane conclusion: what is and is not possible without firmware work
 

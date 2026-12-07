@@ -8,8 +8,13 @@ battery updates, not the streams. What it does:
   every camera, so entities appear on their own and the official EZVIZ
   integration can be dropped;
 - one push connection to the EZVIZ cloud for alarms in real time, for the day
-  that channel delivers -- on this account it has not yet (Finding 13), and the
-  loop re-registers it every cut to keep it ready;
+  that channel delivers -- on this account it has not yet (Finding 13).
+  pyezvizapi 2.x serves push only through its channel-99 worker, which owns
+  the connection and reconnects by itself; this loop never re-registers, it
+  watches the worker's diagnostics and exits only for the failures a fresh
+  process fixes. A token that has not migrated to the channel-99 profile
+  means running without push, not dying over it: the poll carries the motion
+  and the next login migrates;
 - one status poll per interval: battery, switches and the rest, and the motion
   itself -- the status carries `Motion_Trigger`, the same sixty-second-fresh
   signal the official integration's sensor ran on. An interval at or under
@@ -37,6 +42,7 @@ import logging
 import queue
 import signal
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -44,6 +50,7 @@ from typing import Any
 
 import paho.mqtt.client as mqtt
 from pyezvizapi.client import EzvizClient
+from pyezvizapi.exceptions import EzvizAuthTokenExpired, EzvizPushFatalError
 
 from . import __version__
 from .config import (
@@ -70,7 +77,13 @@ from .telemetry_model import (
     state_messages,
     switch_command,
 )
-from .token import SESSION_REJECTED_EXIT, read_token_file, session_rejected
+from .token import (
+    SESSION_REJECTED_EXIT,
+    read_token_file,
+    session_rejected,
+    stored_feature_code,
+    write_owner_only,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -83,21 +96,16 @@ TICK_SECONDS = 1.0
 # this window only the first push asks.
 PUSH_POLL_DEBOUNCE = 10.0
 
-# The EZVIZ push server closes the connection about every keepalive (60 s), and
-# on this account the channel has never delivered an alarm in any state tried
-# (docs/investigation.md, Finding 13). The loop still re-registers at every
-# cut: the connection stays registered and healthy for the day the channel
-# starts delivering, and a re-registration is also the only recovery from the
-# library's own stop() on a payload it cannot decode. A connection that stays
-# down this long is genuinely dead -- every re-registration attempt is failing,
-# and the process restart is the only fix. The window is a minimum: an attempt
-# in flight can hold the loop past it for as long as its cloud calls take.
-PUSH_DOWN_EXIT_AFTER = 120.0
-
-# One re-registration attempt costs a stop and two cloud calls, and its
-# connection comes up asynchronously. The loop waits this long before judging an
-# attempt and trying another, so a slow handshake is not double-registered away.
-PUSH_REREGISTER_SETTLE = 10.0
+# The channel-99 worker retries by itself, one attempt every 30 s, and a
+# broker cut mid-session is its normal diet. This loop re-registers nothing:
+# the only thing left to watch is whether the worker EVER gets connected, and
+# a channel that stays without "connected" this long has failed several of
+# its own attempts -- nothing a second attempt from this process would fix,
+# but a fresh process (and a fresh token check) might. The window sits above
+# an ordinary outage on purpose: the poll, which actually carries the motion,
+# survives the same outage, so restarting the process every five minutes of a
+# dead ISP would buy nothing but log noise.
+PUSH_DOWN_EXIT_AFTER = 600.0
 
 # The command topic shape: ezviz/<serial>/<entity>/set -- four segments, the first
 # and last fixed. A named length instead of a bare 4, so the shape reads as a shape.
@@ -340,6 +348,44 @@ class _BrokerPublish:
             self._client.publish(message.topic, message.payload, retain=message.retain)
 
 
+class _TokenSaver:
+    """Persists the token snapshots the channel-99 worker renews.
+
+    The callback runs on the worker's own thread while it holds the client's
+    token lock, so every login, status call and export on this client waits
+    behind it: it must be cheap. It must also never raise -- pyezvizapi turns
+    an exception into a fatal push failure -- so a write that cannot complete
+    is logged and swallowed: the worker's in-memory token stays valid, and
+    the cost of one missed write is a fresh login after the next restart, not
+    a dead push. Identical snapshots are skipped on the way to that: the
+    worker hands over a full token on every rotation, and most rotations
+    change nothing the file cares about.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        self._last_written: str | None = None
+
+    def __call__(self, token: Mapping[str, Any]) -> None:
+        with self._lock:
+            try:
+                payload = json.dumps(dict(token))
+                if payload == self._last_written:
+                    return
+                write_owner_only(self._path, payload)
+            except (OSError, TypeError, ValueError) as err:
+                _LOGGER.error(
+                    "Could not persist the renewed EZVIZ token to %s: %s. "
+                    "The session stays valid in memory; a restart will need a fresh login.",
+                    self._path,
+                    err,
+                )
+                return
+            self._last_written = payload
+            _LOGGER.info("The EZVIZ push worker renewed the session: token stored.")
+
+
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="ezviz-stream-bridge-telemetry",
@@ -393,7 +439,27 @@ def main(argv: list[str] | None = None) -> int:
         )
         return SESSION_REJECTED_EXIT
 
-    client = EzvizClient(token=dict(token), url=args.region)
+    try:
+        client = EzvizClient(
+            token=dict(token),
+            url=args.region,
+            # The installation identity the token was issued for: a channel-99
+            # token is validated against it, and the default is this host's MAC
+            # -- new every process here, new every container recreation in the
+            # add-on.
+            feature_code=stored_feature_code(token),
+            # The channel-99 worker rotates its credentials and hands every
+            # renewed token to this callback; without it the worker refuses to
+            # start.
+            on_token_updated=_TokenSaver(args.token_file),
+        )
+    except (EzvizAuthTokenExpired, EzvizPushFatalError) as err:
+        # The construction itself validates the channel-99 identity, and a
+        # token that cannot pass it is one only a fresh login replaces.
+        _LOGGER.warning(
+            "The stored EZVIZ session cannot be used (%s): exiting for a fresh login.", err
+        )
+        return SESSION_REJECTED_EXIT
     adapter = CloudCameras(client)
 
     telemetry = Telemetry(
@@ -425,15 +491,107 @@ def main(argv: list[str] | None = None) -> int:
             return SESSION_REJECTED_EXIT
         raise
 
-    _LOGGER.info(
-        "Telemetry up: %d camera(s), pushing alarms to %s:%d, polling every %.0fs.",
-        len(telemetry.serials),
-        args.mqtt_host,
-        args.mqtt_port,
-        args.poll_interval,
-    )
+    if push is None:
+        _LOGGER.info(
+            "Telemetry up: %d camera(s), no alarm push yet (the token migrates on the "
+            "next login); motion follows the %s:%d poll every %.0fs.",
+            len(telemetry.serials),
+            args.mqtt_host,
+            args.mqtt_port,
+            args.poll_interval,
+        )
+    else:
+        _LOGGER.info(
+            "Telemetry up: %d camera(s), pushing alarms to %s:%d, polling every %.0fs.",
+            len(telemetry.serials),
+            args.mqtt_host,
+            args.mqtt_port,
+            args.poll_interval,
+        )
 
     return _run_until_stopped(telemetry, broker, push)
+
+
+class _PushWatch:
+    """The loop's eye on the channel-99 worker: what its diagnostics say, and
+    whether any of it is worth exiting for.
+
+    The worker's `last_error_type` is sticky -- it keeps the name of the last
+    failure even after a reconnect -- so the session-expiry suspicion is not
+    the field but a NEW failure: it is only armed when the failure count has
+    moved past the one the last connected pass saw, and any connected pass
+    clears it. A stale field with no new failure behind it arms nothing. The
+    drop warning is only for a connection that HAD been up: a start-up still
+    negotiating its first session is not a drop.
+    """
+
+    def __init__(self) -> None:
+        self._down_since: float | None = None
+        self._session_expired_seen = False
+        self._failures_when_connected = 0
+        self._ever_connected = False
+
+    def decide(self, push: Any, now: float) -> int | None:
+        """One pass: None to keep running, or the exit code a failure demands.
+
+        Fatal first, before any diagnosis of a state the fatal explains: the
+        error is sticky in the worker and never cleared, so once it is there
+        the only fix is the process restart the exit asks for -- except that a
+        session the cloud stopped accepting is fatal in the worker too, and
+        only a fresh login fixes that one, so it exits with the code that asks
+        the supervisor for the login.
+        """
+        try:
+            push.raise_if_failed()
+        except EzvizPushFatalError as err:
+            if session_rejected(err) or "reauthentication required" in str(err):
+                _LOGGER.warning("The EZVIZ session expired: exiting for a fresh login.")
+                return SESSION_REJECTED_EXIT
+            _LOGGER.error(
+                "The EZVIZ push worker failed fatally (%s): restarting the telemetry.", err
+            )
+            return 1
+
+        diagnostics = push.get_push_diagnostics()
+        connected = _push_connected(diagnostics)
+        failures = diagnostics.get("transient_failures") or 0
+        if connected:
+            self._ever_connected = True
+            self._session_expired_seen = False
+            self._failures_when_connected = failures
+        elif (
+            diagnostics.get("last_error_type") == "EzvizAuthTokenExpired"
+            and failures != self._failures_when_connected
+        ):
+            # An identity the cloud stopped accepting surfaces here as a
+            # transient the worker retries every 30 s, forever and silently --
+            # it never reaches the fatal path. A failure the last connected
+            # pass has not already counted is the one look that catches it, and
+            # the exit code hands the fix (a fresh login) to the supervisor.
+            self._session_expired_seen = True
+        if self._session_expired_seen and not connected:
+            _LOGGER.warning("The EZVIZ session expired: exiting for a fresh login.")
+            return SESSION_REJECTED_EXIT
+
+        was_down = self._down_since is not None
+        self._down_since, push_is_dead = _push_health(connected, self._down_since, now)
+        if self._down_since is not None and not was_down and self._ever_connected:
+            # One line per real drop, not one per second and not one per
+            # start-up: the worker is already retrying on its own 30-second
+            # rhythm, and the line is there so a log without it means the
+            # connection held.
+            _LOGGER.warning("The EZVIZ push connection dropped: the worker is retrying.")
+        if push_is_dead:
+            # The death is decided only after the worker has failed its own
+            # attempts for the whole grace window: it reconnects cuts by
+            # itself, so a restart sooner than that would only interrupt the
+            # poll that actually carries the motion.
+            _LOGGER.error(
+                "The EZVIZ push connection has been down for %.0fs: restarting the telemetry.",
+                PUSH_DOWN_EXIT_AFTER,
+            )
+            return 1
+        return None
 
 
 def _run_until_stopped(
@@ -441,17 +599,22 @@ def _run_until_stopped(
 ) -> int:
     """The main loop: one pass a second, stopped by a signal or a real failure.
 
-    The push connection is re-registered at every cut, because a reconnected
-    session does not deliver. The settle window keeps one attempt from colliding
-    with the next, and a drop that survives all attempts past the grace window
-    is a death: the process restart, which re-registers from scratch, is the
-    only fix left. The local broker reconnects by itself, so a gap there costs
-    only the publishes of that second and a warning.
+    The channel-99 worker owns its connection and reconnects by itself, so
+    this loop re-registers nothing -- it watches. Three failures are worth
+    exiting for, because only a fresh process fixes them: a fatal worker error
+    (raise_if_failed never clears -- the worker is dead for good), a token the
+    cloud stopped accepting (the supervisor can renew it, and the worker's own
+    retries would otherwise swallow the error forever), and a channel that
+    never reaches "connected" again (every one of the worker's own attempts is
+    failing). Without a push at all -- the token has not migrated yet -- the
+    loop simply runs: the poll carries the motion, a warning said so at
+    start-up, and the next login migrates. The local broker reconnects by
+    itself, so a gap there costs only the publishes of that second and a
+    warning.
     """
     stopping = False
     broker_warned = False
-    push_down_since: float | None = None
-    settle_until = 0.0
+    watch = _PushWatch()
 
     def _on_signal(signum: int, _frame: Any) -> None:
         nonlocal stopping
@@ -463,33 +626,11 @@ def _run_until_stopped(
     exit_code = 0
     while not stopping:
         now = time.monotonic()
-        was_down = push_down_since is not None
-        push_down_since, push_is_dead = _push_health(
-            _push_connected(push), push_down_since, now
-        )
-        if push_down_since is not None and not was_down:
-            # One line per drop, not one per second: the rhythm is normal, the
-            # line is there so a log without it means the connection held.
-            _LOGGER.warning("The EZVIZ push connection dropped: re-registering.")
-        if push_is_dead:
-            # The death is decided before another attempt: a final blocked
-            # re-registration would only delay the restart this exit asks for.
-            _LOGGER.error(
-                "The EZVIZ push connection has been down for %.0fs: restarting the telemetry.",
-                PUSH_DOWN_EXIT_AFTER,
-            )
-            exit_code = 1
-            break
-        if push_down_since is not None and not stopping:
-            # No attempts once a stop was asked for: the calls block the main
-            # thread, and the supervisor's shutdown grace is shorter than they
-            # can take. An attempt already in flight when the signal lands can
-            # still overrun it -- that much is inherent to the thread model.
-            settle_until, session_exit = _push_recovery(
-                push, now, settle_until
-            )
-            if session_exit is not None:
-                exit_code = session_exit
+
+        if push is not None:
+            failure = watch.decide(push, now)
+            if failure is not None:
+                exit_code = failure
                 break
 
         if not broker.is_connected():
@@ -518,18 +659,23 @@ def _shutdown(broker: mqtt.Client, telemetry: Telemetry, push: Any) -> None:
 
     A clean stop tells the broker so entities do not linger "available" behind
     a process that is gone; the last will covers the unclean case. The push
-    stop is best-effort by design: the server has usually already cut us off,
-    and its stop endpoint hangs up mid-request. The broker is told first, so a
-    failure there costs nothing but the unregistration -- which the next
-    registration replaces anyway. It must never raise: the caller's exit code
-    is the supervisor's contract (a rejected session demands a fresh login; a
-    dead push, a restart), and a goodbye is not worth rewriting it.
+    stop is best-effort by design: it joins the worker's thread up to five
+    seconds and can raise a TimeoutError when a negotiation is in flight --
+    the worker is a daemon either way, so a stop that fails costs nothing but
+    the goodbye, and a process running without a push (token not yet migrated)
+    has nothing to say goodbye to. The broker is told first, so a failure there
+    costs nothing but the unregistration -- which the next registration
+    replaces anyway. It must never raise: the caller's exit code is the
+    supervisor's contract (a rejected session demands a fresh login; a dead
+    push, a restart), and a goodbye is not worth rewriting it.
     """
     for serial in telemetry.serials:
         broker.publish(f"ezviz/{serial}/availability", OFFLINE, retain=True)
     broker.publish(BRIDGE_AVAILABILITY_TOPIC, OFFLINE, retain=True)
     broker.loop_stop()
     broker.disconnect()
+    if push is None:
+        return
     try:
         push.stop()
     except Exception as err:  # noqa: BLE001 - the exit code outranks the goodbye
@@ -541,10 +687,11 @@ def _push_health(
 ) -> tuple[float | None, bool]:
     """One pass of the push health decision: the new clock, and whether to exit.
 
-    A drop starts the clock but exits nothing -- the reconnect is usually a
-    second away. A drop that is still down past PUSH_DOWN_EXIT_AFTER is a death:
-    nothing reconnects it, and the process restart (which re-registers the
-    push) is the only fix. A reconnect anywhere resets the clock.
+    A drop starts the clock but exits nothing -- the worker reconnects cuts by
+    itself. A drop that is still down past PUSH_DOWN_EXIT_AFTER is a death:
+    the worker has failed every one of its own attempts, and the process
+    restart (which renews the token on its way in) is the only fix left. A
+    reconnect anywhere resets the clock.
     """
     if connected:
         return None, False
@@ -553,71 +700,44 @@ def _push_health(
     return down_since, (now - down_since) >= PUSH_DOWN_EXIT_AFTER
 
 
-def _push_recovery(
-    push: Any, now: float, settle_until: float
-) -> tuple[float, int | None]:
-    """One pass of the push recovery: re-register when due, or wait out a
-    fresh attempt's settle window.
+def _push_connected(diagnostics: Mapping[str, Any]) -> bool:
+    """Whether the worker's diagnostics describe a live, negotiated session.
 
-    Returns the new settle deadline and the exit code a rejected session
-    demands (None = keep running). A failed re-registration is retried on the
-    same settle rhythm: the grace window in the health check, not this
-    function, decides when the failures have gone on long enough.
+    pyezvizapi 2.x exposes no socket handle to inspect: the worker owns the
+    connection, and `get_push_diagnostics()` is the one health source. Its
+    "connected" state is synthesized -- true only while a negotiated session
+    is ready -- so a worker still negotiating answers "connecting", which is
+    presence, not an outage.
     """
-    if now < settle_until:
-        return settle_until, None
-    try:
-        _reregister_push(push)
-    except Exception as err:  # noqa: BLE001 - the loop retries or exits
-        if session_rejected(err):
-            _LOGGER.warning("The EZVIZ session expired: exiting for a fresh login.")
-            return settle_until, SESSION_REJECTED_EXIT
-        _LOGGER.warning("The EZVIZ push re-registration failed (%s); retrying.", err)
-    return now + PUSH_REREGISTER_SETTLE, None
-
-
-def _reregister_push(push: Any) -> None:
-    """Re-register a cut push session: stop the old one, register a fresh one.
-
-    The channel has not delivered on this account in any state tried (Finding
-    13), so this is not a delivery fix -- it is upkeep: the session stays
-    freshly registered and healthy for the day the server starts serving it,
-    and a fresh registration is also the only recovery from the library's own
-    stop() on a payload it cannot decode. The stop must run even though it
-    usually fails: it joins the old paho loop thread, and it is the only
-    server-side unregistration the old registration ever gets -- without it,
-    one zombie registration per cut would pile up at the server. Failures of
-    the fresh registration travel up: the loop retries inside the grace window
-    and exits past it.
-    """
-    try:
-        push.stop()
-    except Exception as err:  # noqa: BLE001 - the stop endpoint hangs up on a cut session
-        _LOGGER.debug("The push stop before re-registration failed (%s); continuing.", err)
-    push.connect()
-
-
-def _push_connected(push: Any) -> bool:
-    """Whether the EZVIZ push connection is carrying messages.
-
-    pyezvizapi's MQTTClient has no `is_connected` of its own: the live connection
-    is its `mqtt_client` attribute, None until `connect()` builds it. Reading
-    through both is what keeps the loop's first pass from crashing -- and what
-    notices the stop() the library calls on a payload it cannot decode, which is
-    the one way the push dies with no exception and no reconnect.
-    """
-    paho_client = getattr(push, "mqtt_client", None)
-    return paho_client is not None and bool(paho_client.is_connected())
+    return diagnostics.get("state") == "connected"
 
 
 def _connect_push(client: EzvizClient, telemetry: Telemetry) -> Any:
-    """Register and connect the EZVIZ push channel, or say why it cannot be had."""
+    """Register and connect the channel-99 push, or say why it cannot be had.
+
+    `connect()` validates synchronously -- a token that never migrated to the
+    channel-99 profile, a missing token-persistence callback, an identity
+    mismatch -- and returns before the broker connection, which the worker
+    negotiates on its own thread. A token the cloud stopped accepting is not
+    one of these failures to die over: the poll is the session's authority
+    (its own rejected session exits with the code that renews the token), and
+    the push is best-effort -- an unmigrated token means running without push
+    until the next login migrates, not a restart loop that spends a login per
+    cycle on a token the cloud is still accepting. Anything else is a real
+    start-up failure the supervisor should see.
+    """
     try:
         push = client.get_mqtt_client(on_message_callback=telemetry.on_push)
         push.connect()
+    except EzvizAuthTokenExpired as err:
+        _LOGGER.warning(
+            "The EZVIZ push is unavailable (%s): the token is not migrated to the "
+            "channel-99 profile. Motion comes from the poll meanwhile, and the next "
+            "login migrates.",
+            err,
+        )
+        return None
     except Exception as err:  # noqa: BLE001 - reported to the supervisor, which retries
-        if session_rejected(err):
-            sys.exit(SESSION_REJECTED_EXIT)
         _LOGGER.error("The EZVIZ push connection failed: %s", err)
         sys.exit(1)
     return push

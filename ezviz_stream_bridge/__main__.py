@@ -20,7 +20,7 @@ from .config import (
 from .devices import list_account_cameras
 from .log import configure_logging
 from .supervisor import Supervisor
-from .token import TokenStore, read_token_file
+from .token import TokenStore, read_token_file, stored_feature_code
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -136,7 +136,7 @@ def _client_for_listing(options: dict[str, Any], token_file: Path) -> EzvizClien
 
     token = read_token_file(token_file)
     if token is not None:
-        return EzvizClient(token=token, url=region)
+        return EzvizClient(token=token, url=region, feature_code=stored_feature_code(token))
 
     username = str(options.get("username") or "").strip()
     password = str(options.get("password") or "")
