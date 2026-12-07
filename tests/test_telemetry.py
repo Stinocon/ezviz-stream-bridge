@@ -158,65 +158,28 @@ def test_a_push_lights_motion_immediately() -> None:
     assert recorder.topics()["ezviz/BE9999999/motion"] == "ON"
 
 
-def test_start_clears_the_retired_sensor_discovery() -> None:
-    # 0.2.14 replaces the last-alarm-picture sensor with an image entity. The old
-    # discovery config is retained on the broker, and a retained config that
-    # nothing owns anymore keeps a broken sensor alive in Home Assistant.
+def test_start_clears_the_retired_alarm_picture_discovery() -> None:
+    # The sensor up to 0.2.13 and the image of 0.2.14: both discovery configs are
+    # retained on the broker, and a retained config nobody owns anymore keeps a
+    # broken entity alive in Home Assistant.
     telemetry, recorder, _, _ = _telemetry()
 
     telemetry.start()
 
-    retired = [
-        message
+    retired = sorted(
+        message.topic
         for message in recorder.messages
-        if message.topic == "homeassistant/sensor/ezviz_BE9999999_last_alarm_pic/config"
+        if "last_alarm_pic/config" in message.topic
+    )
+    assert retired == [
+        "homeassistant/image/ezviz_BE9999999_last_alarm_pic/config",
+        "homeassistant/sensor/ezviz_BE9999999_last_alarm_pic/config",
     ]
-    assert len(retired) == 1
-    assert retired[0].payload == ""
-    assert retired[0].retain
-
-
-def test_the_alarm_picture_is_published_only_when_the_alarm_changes() -> None:
-    """The cloud re-signs the alarm picture URL on every read, so the URL is never
-    twice the same even when the picture is. Publishing it per poll would have the
-    image entity re-download the same picture every interval; the alarm time is
-    the identity of the picture, so that is what decides a new publication."""
-    status = _status()
-    status["last_alarm_time"] = "2026-01-02 03:04:05"
-    status["last_alarm_pic"] = "https://example.test/signed-1.jpg"
-    telemetry, recorder, client, clock = _telemetry(statuses={"BE9999999": status})
-
-    telemetry.start()
-    first = [
-        message
+    assert all(
+        message.payload == "" and message.retain
         for message in recorder.messages
-        if message.topic == "ezviz/BE9999999/last_alarm_pic"
-    ]
-    assert [message.payload for message in first] == ["https://example.test/signed-1.jpg"]
-
-    # Same alarm, freshly signed URL: the picture is not new, nothing is published.
-    recorder.messages.clear()
-    client.statuses["BE9999999"]["last_alarm_pic"] = "https://example.test/signed-2.jpg"
-    clock.advance(300.0)
-    telemetry.tick()
-    assert not [
-        message
-        for message in recorder.messages
-        if message.topic == "ezviz/BE9999999/last_alarm_pic"
-    ]
-
-    # A new alarm time: the new picture is published once.
-    client.statuses["BE9999999"]["last_alarm_time"] = "2026-01-02 05:06:07"
-    client.statuses["BE9999999"]["last_alarm_pic"] = "https://example.test/signed-3.jpg"
-    recorder.messages.clear()
-    clock.advance(300.0)
-    telemetry.tick()
-    published = [
-        message.payload
-        for message in recorder.messages
-        if message.topic == "ezviz/BE9999999/last_alarm_pic"
-    ]
-    assert published == ["https://example.test/signed-3.jpg"]
+        if "last_alarm_pic/config" in message.topic
+    )
 
 
 def test_a_push_for_another_camera_is_ignored() -> None:

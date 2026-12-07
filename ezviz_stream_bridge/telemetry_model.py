@@ -87,11 +87,11 @@ _ENTITIES = (
     _Entity("last_alarm_type_code", "sensor", "Last alarm type code"),
     _Entity("last_alarm_type_name", "sensor", "Last alarm type name"),
     _Entity("last_alarm_time", "sensor", "Last alarm time"),
-    # An image, not a sensor: the picture is a signed URL of 300+ characters, and a
-    # sensor state stops at Home Assistant's 255-character limit -- the entity sat
-    # on "unknown" and logged two warnings per poll. As an image entity the URL is
-    # a pointer HA fetches itself, and the payload never becomes a state.
-    _Entity("last_alarm_pic", "image", "Last alarm picture"),
+    # No last_alarm_pic entity, on purpose: the cloud hands that URL out Hik-encrypted
+    # (`hikencodepicture`, opened only by the device's verification code) and with a
+    # content type no HA entity accepts -- as a sensor its 300-plus-character state
+    # sat over Home Assistant's 255 limit, as an image entity the bytes never render.
+    # An absent entity is honest; the alarm's type, name and time remain.
     _Entity("local_ip", "sensor", "Local IP"),
     _Entity("wan_ip", "sensor", "WAN IP"),
     _Entity("supported_channels", "sensor", "Supported channels"),
@@ -152,18 +152,20 @@ def retired_discovery_messages(
     """Empty retained payloads that delete discovery configs this bridge no longer owns.
 
     A discovery config survives on the broker after the version that published it
-    is gone: it is retained, and nothing retracts it. Until 0.2.13 the alarm
-    picture was discovered as a sensor whose state could not fit in Home
-    Assistant -- clearing that config is what retires the broken entity for good.
-    Published once per camera at startup; on a broker that never saw the old
-    config, an empty retained payload is a no-op.
+    is gone: it is retained, and nothing retracts it. Two generations have to be
+    cleared for the alarm picture: the sensor every version up to 0.2.13
+    discovered (its state never fit in Home Assistant) and the image 0.2.14 did
+    (the cloud's Hik-encrypted bytes never render). Published once per camera at
+    startup; on a broker that never saw a config, an empty retained payload is a
+    no-op.
     """
     return [
         Published(
-            f"{discovery_prefix}/sensor/ezviz_{serial}_last_alarm_pic/config",
+            f"{discovery_prefix}/{domain}/ezviz_{serial}_last_alarm_pic/config",
             "",
             retain=True,
         )
+        for domain in ("sensor", "image")
     ]
 
 
@@ -217,6 +219,7 @@ def discovery_messages(
         config: dict[str, Any] = {
             "name": entity.name,
             "unique_id": f"ezviz_{serial}_{entity.key}",
+            "state_topic": f"ezviz/{serial}/{entity.key}",
             # Two availabilities: the bridge's LWT covers a hard kill, the per-camera
             # topic covers the cloud losing just this one camera.
             "availability": [
@@ -226,14 +229,6 @@ def discovery_messages(
             "device": device,
             **dict(entity.extra),
         }
-        if entity.domain == "image":
-            # The image does not read the topic as a state: the URL is extracted by
-            # `url_template` and fetched. `value` is the raw payload -- the bridge
-            # publishes the URL as plain text, not JSON.
-            config["url_topic"] = f"ezviz/{serial}/{entity.key}"
-            config["url_template"] = "{{ value }}"
-        else:
-            config["state_topic"] = f"ezviz/{serial}/{entity.key}"
         if entity.domain in {"binary_sensor", "switch"}:
             config["payload_on"] = ON
             config["payload_off"] = OFF
@@ -251,25 +246,18 @@ def discovery_messages(
     return messages
 
 
-def state_messages(
-    status: Mapping[str, Any], *, motion_active: bool, alarm_pic_new: bool = True
-) -> list[Published]:
+def state_messages(status: Mapping[str, Any], *, motion_active: bool) -> list[Published]:
     """The state messages for one camera, published after a poll or a push.
 
     Motion is passed separately because it is timing-driven, not a status field:
     a poll that sees the alarm already old would otherwise read "off" while the
-    push-driven window is still open. The alarm picture is the same kind of
-    timing question: the cloud re-signs its URL on every read, so "the URL
-    changed" is always true and never means anything -- the caller decides
-    whether the alarm it belongs to is new, and only then is it published.
+    push-driven window is still open.
     """
     serial = str(status["serial"])
     topics: dict[str, str] = {"motion": ON if motion_active else OFF}
 
     for entity in _ENTITIES:
         if entity.key == "motion" or entity.source not in status:
-            continue
-        if entity.key == "last_alarm_pic" and not alarm_pic_new:
             continue
         value = status[entity.source]
         if value is None or value == "":
