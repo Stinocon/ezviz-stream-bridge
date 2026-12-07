@@ -23,7 +23,7 @@ from ezviz_stream_bridge.supervisor import (
     Supervisor,
     _Proxy,
 )
-from ezviz_stream_bridge.token import SESSION_REJECTED_EXIT
+from ezviz_stream_bridge.token import SESSION_REJECTED_EXIT, CredentialsRejectedError
 
 
 def _proxy() -> _Proxy:
@@ -448,13 +448,50 @@ def test_telemetry_credentials_file_is_owner_only(
         return _FakeProcess()
 
     monkeypatch.setattr(supervisor_module.subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(supervisor_module, "DEFAULT_MQTT_CREDENTIALS", credentials)
     supervisor = _supervisor(
         mqtt_host="core-mosquitto",
         mqtt_username="bridge",
         mqtt_password="broker-secret",  # noqa: S106 - a fixture value, not a credential
     )
+    # The credentials ride with the token file's directory; the test's token
+    # store is a fake with a relative path, so point the instance at the tmp
+    # directory the way a real --token-file would.
+    monkeypatch.setattr(supervisor, "_mqtt_credentials", credentials)
     supervisor._start(supervisor._telemetry)
 
     mode = stat.S_IMODE(credentials.stat().st_mode)
     assert mode == 0o600
+
+
+def test_a_fatal_login_stops_the_pass_instead_of_one_login_per_camera() -> None:
+    """Regression: a rejected account used to be asked again for every camera.
+
+    The pass that decided the login is fatal kept walking its list, and each
+    remaining camera spent another full login on an account the first one had
+    already said is unusable -- the exact spend the credentials policy forbids.
+    """
+
+    class RejectingTokens(_FakeTokens):
+        calls = 0
+
+        def ensure(self, *, force: bool = False) -> None:
+            type(self).calls += 1
+            raise CredentialsRejectedError("the cloud refused the configured credentials")
+
+    options: dict[str, object] = {
+        "username": "user@example.com",
+        "password": "secret",
+        "region": "apiieu.ezvizlife.com",
+        "cameras": [
+            {"serial": "BB1234567", "port": 8558},
+            {"serial": "CC7654321", "port": 8559},
+        ],
+    }
+    config = BridgeConfig.from_options(options)
+    supervisor = Supervisor(config, RejectingTokens())  # type: ignore[arg-type]
+
+    supervisor._reconcile()
+
+    assert RejectingTokens.calls == 1
+    assert supervisor._fatal
+    assert supervisor._stopping

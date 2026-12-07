@@ -43,7 +43,7 @@ from typing import Any, cast
 from urllib.parse import urlparse
 
 from pyezvizapi.client import EzvizClient
-from pyezvizapi.exceptions import DeviceException, PyEzvizError
+from pyezvizapi.exceptions import PyEzvizError
 
 from . import __version__
 from .hub import StreamHub, Subscription
@@ -155,6 +155,7 @@ class ProxyServer(ThreadingHTTPServer):
             on_untrack=self.untrack,
             on_camera_timeout=lambda conn_id, err: _on_camera_timeout(self, conn_id, err),
             on_cloud_error=lambda conn_id, err: _on_cloud_error(self, conn_id, err),
+            on_permanent_error=lambda conn_id, err: _on_permanent_error(self, conn_id, err),
             on_no_video=lambda conn_id: _on_no_video(self, conn_id),
             max_duration=max_stream_duration,
         )
@@ -393,12 +394,13 @@ def _log_session_event(conn_id: int, event: str, elapsed: float) -> None:
         _LOGGER.info("[VTM]  conn=%d first-remux-byte after=%.3fs", conn_id, elapsed)
 
 
-def _on_camera_timeout(server: ProxyServer, conn_id: int, err: DeviceException) -> str:
-    """Log a camera that did not deliver in time, arm the cooldown, and name the close reason.
+def _on_camera_timeout(server: ProxyServer, conn_id: int, err: Exception) -> str:
+    """Log a camera-side ending, arm the cooldown, and name the close reason.
 
-    Asleep, or waking slowly: expected for a battery doorbell, and the consumer will retry with
-    a fresh GET -- which is what the cooldown holds back, so the camera is not woken again the
-    instant it has fallen asleep.
+    Asleep, waking slowly, or gone -- a mid-stream timeout, a clean close at a packet
+    boundary, a reset: all of them are the camera deciding the stream is over, and the
+    consumer will retry with a fresh GET -- which is what the cooldown holds back, so
+    the camera is not woken again the instant it has fallen asleep.
     """
     server.start_cooldown()
     _LOGGER.warning("[VTM]  conn=%d %s", conn_id, err)
@@ -426,6 +428,31 @@ def _on_no_video(server: ProxyServer, conn_id: int) -> str:
         conn_id,
     )
     return "no video"
+
+
+def _on_permanent_error(server: ProxyServer, conn_id: int, err: PyEzvizError) -> str:
+    """Log a session the add-on's own configuration doomed, and hold the next wake-up back.
+
+    An FFmpeg that will not launch, a camera that encrypts what no media key can decode:
+    the retry cannot fix either, and by the time the session fails the camera has already
+    been woken once. The consumer's reconnect loop would knock again for the same nothing,
+    so the cooldown is armed here -- the user fixes the option, and the next wake-up is
+    the one that can work.
+    """
+    server.start_cooldown()
+    _LOGGER.error(
+        "[VTM]  conn=%d %s",
+        conn_id,
+        err,
+    )
+    if server.timeout_cooldown > 0:
+        _LOGGER.info(
+            "[VTM]  conn=%d this failure is permanent until the configuration is "
+            "fixed; the next wake-up is held back for %.0fs",
+            conn_id,
+            _cooldown_duration(server.timeout_cooldown, server.wake_failures),
+        )
+    return "error"
 
 
 def _on_cloud_error(server: ProxyServer, conn_id: int, err: PyEzvizError) -> str:
@@ -547,11 +574,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
         except OSError:
             reason = "client disconnected"
-        except DeviceException as err:
-            reason = _on_camera_timeout(server, conn_id, err)
-        except PyEzvizError as err:
-            reason = _on_cloud_error(server, conn_id, err)
         except Exception:
+            # The handler thread itself: subscribe only constructs and starts, and the
+            # session's own failures are classified where the session ran, in the hub's
+            # producer thread -- re-classifying them here would count one wake-up
+            # failure twice.
             reason = "error"
             _LOGGER.exception("[HTTP] conn=%d request handler failed", conn_id)
         finally:
@@ -563,11 +590,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             remaining = server.closed()
             _LOGGER.info("[HTTP] conn=%d subscription closed", conn_id)
             _LOGGER.info(
-                "[HTTP] conn=%d closed after=%.3fs reason=%r bytes=%d video-packets=%d active=%d",
+                "[HTTP] conn=%d closed after=%.3fs reason=%r bytes=%d "
+                "session-video-packets=%d active=%d",
                 conn_id,
                 time.monotonic() - started,
                 reason,
                 subscription.bytes_out if subscription is not None else 0,
+                # The session's own counter, not this connection's: every concurrent
+                # consumer reads the same stream, so the label says whose number it is.
                 subscription.session.metrics.video_packets if subscription is not None else 0,
                 remaining,
             )
@@ -703,24 +733,39 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 def _load_media_key(path: Path, serial: str) -> str | None:
-    """The media key for `serial` from the keys file, or None when there is none."""
+    """The media key for `serial` from the keys file, or None when there is none.
+
+    Only a non-empty string counts: anything else in the file's slot is damage,
+    and handing it to the decryptor would surface as an unrelated failure inside
+    the session instead of a diagnosis at start-up.
+    """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
     if not isinstance(data, dict):
         return None
-    return data.get(serial) or None
+    value = data.get(serial)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        _LOGGER.warning(
+            "The media key for %s in %s is not a key: ignoring it.",
+            serial,
+            path,
+        )
+        return None
+    return value
 
 
 def main(argv: list[str] | None = None) -> int:
     """Serve one camera's stream until terminated. Returns a process exit code."""
     args = _parse_args(argv)
     configure_logging(level_for(args.log_level))
-    path = args.path or f"/{args.serial}.ts"
-    # Normalized the way the HTTP layer sees it (leading slashes collapse), so //status
-    # cannot slip past the guard and end up shadowed by the status endpoint.
-    if ("/" + path.lstrip("/")).rstrip("/") == "/status":
+    # The routing compares against urlparse's path, which always starts with a slash:
+    # normalize here, or a --path without one binds and then 404s every request.
+    path = "/" + (args.path or f"{args.serial}.ts").lstrip("/")
+    if path.rstrip("/") == "/status":
         _LOGGER.error("--path /status is reserved for the proxy's status endpoint.")
         return 1
 

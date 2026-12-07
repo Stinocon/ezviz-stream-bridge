@@ -9,8 +9,9 @@ from collections import deque
 from collections.abc import Callable
 
 from pyezvizapi.exceptions import DeviceException, PyEzvizError
+from pyezvizapi.streaming.cloud.protocol import VtmStreamEOF
 
-from .session import CloudSession
+from .session import CloudSession, SessionConfigurationError
 
 _LOGGER = logging.getLogger(__name__)
 _REPLAY_BYTES = 512 * 1024
@@ -107,8 +108,9 @@ class StreamHub:
         before_start: Callable[[CloudSession], None],
         on_track: Callable[[CloudSession], None],
         on_untrack: Callable[[CloudSession], None],
-        on_camera_timeout: Callable[[int, DeviceException], str],
+        on_camera_timeout: Callable[[int, Exception], str],
         on_cloud_error: Callable[[int, PyEzvizError], str],
+        on_permanent_error: Callable[[int, PyEzvizError], str],
         on_no_video: Callable[[int], str],
         max_duration: float = 0,
     ) -> None:
@@ -118,6 +120,7 @@ class StreamHub:
         self._on_untrack = on_untrack
         self._on_camera_timeout = on_camera_timeout
         self._on_cloud_error = on_cloud_error
+        self._on_permanent_error = on_permanent_error
         self._on_no_video = on_no_video
         self._max_duration = max_duration
         self._condition = threading.Condition()
@@ -244,6 +247,18 @@ class StreamHub:
                 reason = self._on_no_video(connection_id)
         except DeviceException as err:
             reason = self._on_camera_timeout(connection_id, err)
+        except VtmStreamEOF as err:
+            # The peer closed on a packet boundary: for a battery camera that is going
+            # back to sleep just as much as a timeout is, and the reconnect that follows
+            # must be held back the same way or it knocks on a sleeping camera.
+            reason = self._on_camera_timeout(connection_id, err)
+        except ConnectionResetError as err:
+            # The camera side dropped the connection mid-packet. The pump records it as
+            # the writer's error and this is where it lands: a camera-side ending, with
+            # the cooldown that keeps the consumer's reconnect from waking it again.
+            reason = self._on_camera_timeout(connection_id, err)
+        except SessionConfigurationError as err:
+            reason = self._on_permanent_error(connection_id, err)
         except PyEzvizError as err:
             reason = self._on_cloud_error(connection_id, err)
         except Exception:

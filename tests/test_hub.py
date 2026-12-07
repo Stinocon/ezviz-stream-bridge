@@ -48,6 +48,7 @@ def _hub(
             on_untrack=lambda _session: None,
             on_camera_timeout=lambda _conn_id, _err: "camera timeout",
             on_cloud_error=lambda _conn_id, _err: "error",
+            on_permanent_error=lambda _conn_id, _err: "error",
             on_no_video=lambda _conn_id: "no video",
             max_duration=max_duration,
         ),
@@ -214,6 +215,7 @@ def test_a_session_that_never_saw_video_hands_the_cooldown_its_reason() -> None:
         on_untrack=lambda _session: None,
         on_camera_timeout=lambda _conn_id, _err: "camera timeout",
         on_cloud_error=lambda _conn_id, _err: "error",
+        on_permanent_error=lambda _conn_id, _err: "error",
         on_no_video=lambda conn_id: calls.append(conn_id) or "no video",
         max_duration=0,
     )
@@ -248,3 +250,54 @@ def test_an_unsubscribed_consumers_read_ends_instead_of_spinning() -> None:
         result = subscription.read(timeout=0.05)
     assert result is None
     assert subscription.reason == "client gone"
+
+
+def test_a_camera_side_ending_is_a_camera_timeout_whatever_the_wire_looked_like() -> None:
+    """Regression: a clean EOF and a TCP reset were once classified as errors.
+
+    Both mean the camera ended the stream -- going back to sleep, or dropping the
+    connection -- and the reconnect that follows has to be held back, or it knocks
+    on a sleeping battery camera with no pause. A cloud error is a different
+    outcome with a different answer, and neither of these is one.
+    """
+
+    def route_of(ending: BaseException) -> tuple[str | None, list[str]]:
+        routes: list[str] = []
+
+        def make_session(_connection_id: int) -> _FakeSession:
+            session = _FakeSession()
+
+            def run(_output: object) -> None:
+                raise ending
+
+            session.run = run  # type: ignore[method-assign]
+            return session
+
+        hub = StreamHub(
+            make_session=make_session,  # type: ignore[arg-type]
+            before_start=lambda _session: None,  # type: ignore[arg-type]
+            on_track=lambda _session: None,
+            on_untrack=lambda _session: None,
+            on_camera_timeout=lambda _conn_id, _err: routes.append("camera timeout")
+            or "camera timeout",
+            on_cloud_error=lambda _conn_id, _err: routes.append("cloud error") or "error",
+            on_permanent_error=lambda _conn_id, _err: routes.append("permanent") or "error",
+            on_no_video=lambda _conn_id: "no video",
+            max_duration=0,
+        )
+        subscription = hub.subscribe(1)
+        deadline = time.monotonic() + 2
+        while subscription.reason is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return subscription.reason, routes
+
+    from pyezvizapi.streaming.cloud.protocol import VtmStreamEOF  # noqa: PLC0415
+
+    for ending in (
+        VtmStreamEOF("Peer closed at a complete packet boundary."),
+        ConnectionResetError("connection reset by peer"),
+    ):
+        reason, routes = route_of(ending)
+
+        assert reason == "camera timeout", ending
+        assert routes == ["camera timeout"], ending

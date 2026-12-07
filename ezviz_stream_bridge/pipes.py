@@ -70,6 +70,10 @@ class _AudioPipe:
         """Offer audio bytes to the pipe, keeping what it will not take."""
         with self._lock:
             if self._closed:
+                # Counted, not vanished: `dropped` is the number the session's
+                # report reads, and a frame offered as the watchdog closed the
+                # pipe is audio that never reached FFmpeg all the same.
+                self.dropped += len(frames)
                 return
             self._pending.append(frames)
             self._pending_bytes += len(frames)
@@ -140,9 +144,14 @@ class _VideoPipe:
     camera into a queue nobody reads.
     """
 
-    def __init__(self, fd: int) -> None:
-        self._fd = fd
-        os.set_blocking(fd, False)
+    def __init__(self, stream: BinaryIO) -> None:
+        # The wrapper, not the descriptor number: closing the number leaves the
+        # wrapper owning a fd that may already be recycled, and its later close()
+        # would hit whatever now holds that number. The wrapper's own close is
+        # idempotent, which is what makes every later close a no-op.
+        self._stream = stream
+        self._fd = stream.fileno()
+        os.set_blocking(self._fd, False)
         self._pending: deque[bytes] = deque()
         self._pending_bytes = 0
         self.dropped = 0
@@ -178,10 +187,9 @@ class _VideoPipe:
         self.dropped_chunks += len(self._pending)
         self._pending.clear()
         self._pending_bytes = 0
-        if self._fd >= 0:
-            fd, self._fd = self._fd, -1
-            with suppress(OSError):
-                os.close(fd)
+        with suppress(OSError):
+            self._stream.close()
+        self._fd = -1
 
     def _drain(self) -> None:
         """Write what fits, oldest first, and keep the rest. A reader that is gone raises,

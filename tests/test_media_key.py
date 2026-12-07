@@ -209,3 +209,53 @@ def test_a_typed_code_is_stored_owner_only_and_wins_over_a_fetched_key(
 
     assert store.get(SERIAL) == "the-printed-code"
     assert stat.S_IMODE((tmp_path / "keys.json").stat().st_mode) == 0o600
+
+
+def test_a_network_failure_behind_a_code_does_not_arm_the_guard(tmp_path: Path) -> None:
+    """Regression: a code-carrying request that died on the network used to latch.
+
+    The latch costs the owner a day of "the cloud wanted a verification code" --
+    for an email the cloud never sent. A failure that is not a refusal now puts
+    the guard back the way it was: nothing before, nothing after.
+    """
+    store = _store(tmp_path)
+    failing = FakeClient(fail_with=ConnectionError("network is unreachable"))
+
+    assert store.ensure(failing, SERIAL, code="123456", now=lambda: 1_000_000.0) is None
+
+    # No refusal happened, so no day-long wait: a retry is allowed at once.
+    working = FakeClient()
+    assert store.ensure(working, SERIAL, code="123456", now=lambda: 1_000_000.0 + 1) == (
+        "the-media-key"
+    )
+
+
+def test_a_network_failure_keeps_an_earlier_refusals_latch(tmp_path: Path) -> None:
+    """The email an earlier refusal cost is already paid for; a hiccup does not forgive it."""
+    store = _store(tmp_path)
+    refused = FakeClient(fail_with=EzvizAuthVerificationCode("code required"))
+    assert store.ensure(refused, SERIAL, now=lambda: 1_000_000.0) is None
+
+    failing = FakeClient(fail_with=ConnectionError("network is unreachable"))
+    assert (
+        store.ensure(failing, SERIAL, code="123456", now=lambda: 1_000_000.0 + 10) is None
+    )
+    # The earlier refusal's day still runs.
+    later = FakeClient()
+    assert store.ensure(later, SERIAL, now=lambda: 1_000_000.0 + 20) is None
+    assert (
+        store.ensure(FakeClient(), SERIAL, now=lambda: 1_000_000.0 + CLOUD_KEY_ATTEMPT_INTERVAL)
+        == "the-media-key"
+    )
+
+
+def test_a_guard_file_that_is_not_utf8_disarms_instead_of_crashing(tmp_path: Path) -> None:
+    """Regression: undecodable guard bytes once escaped the store's handler.
+
+    UnicodeDecodeError is a ValueError, not an OSError: a bit-rotted guard file
+    used to take the store down with it, and with it every camera's key fetch.
+    """
+    (tmp_path / "attempts.json").write_bytes(b"\xff\xfe\x00\x01")
+    store = _store(tmp_path)
+
+    assert store.ensure(FakeClient(), SERIAL, now=lambda: 0.0) == "the-media-key"

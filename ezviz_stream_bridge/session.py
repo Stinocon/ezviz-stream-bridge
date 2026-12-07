@@ -77,6 +77,17 @@ _LOGGER = logging.getLogger(__name__)
 # packets, and the caller has to filter them out exactly as the library does internally.
 _STREAM_CHANNELS = (VtmChannel.STREAM, VtmChannel.ENCRYPTED_STREAM)
 
+
+class SessionConfigurationError(PyEzvizError):
+    """A session failure the add-on's own configuration causes, not the camera's day.
+
+    An FFmpeg that will not launch, a stream the camera encrypts while no media key is
+    configured: every retry hits the same wall, and each attempt costs a battery camera
+    a wake-up. The hub routes it to the handler that says so and holds the next wake-up
+    back, instead of letting the consumer's reconnect loop knock for nothing.
+    """
+
+
 # Per-read timeout on the VTM socket, matching the library's own default.
 VTM_SOCKET_TIMEOUT = 10.0
 
@@ -214,7 +225,8 @@ class SessionMetrics:
 
 
 class CloudSession:
-    """A cancellable VTM -> MPEG-TS session for exactly one consumer."""
+    """A cancellable VTM -> MPEG-TS session for one camera, shared by every consumer
+    the hub has attached."""
 
     def __init__(  # noqa: PLR0913 - every one of these is injected by a test
         self,
@@ -480,7 +492,9 @@ class CloudSession:
             for descriptor in (audio_read, audio_write):
                 if descriptor is not None:
                     os.close(descriptor)
-            raise PyEzvizError(f"Could not launch FFmpeg at {self._ffmpeg_path!r}: {err}") from err
+            raise SessionConfigurationError(
+                f"Could not launch FFmpeg at {self._ffmpeg_path!r}: {err}"
+            ) from err
         if audio_read is not None and audio_write is not None:
             # The child holds its own copy of the read end now; keeping ours would mean an
             # input FFmpeg never sees the end of.
@@ -488,8 +502,12 @@ class CloudSession:
             self._audio_pipe = _AudioPipe(audio_write)
             # The video goes through a bounded queue for the same reason the audio does:
             # with a second input to interleave, FFmpeg reads the video with a delay, and a
-            # blocking stdin parks the pump that has to keep the audio moving.
-            self._video_pipe = _VideoPipe(process.stdin.fileno())
+            # blocking stdin parks the pump that has to keep the audio moving. The wrapper,
+            # not its descriptor number, so closing it is what closes it everywhere.
+            stdin = process.stdin
+            if stdin is None:  # pragma: no cover - Popen(stdin=PIPE) always provides one
+                raise PyEzvizError("FFmpeg was started without a stdin pipe")
+            self._video_pipe = _VideoPipe(stdin)
         return process
 
     def _launch_remux(
@@ -757,10 +775,13 @@ class CloudSession:
                     self._label(),
                     codec,
                 )
-            else:
-                self._remember_parameter_sets(packets, codec, payload_type)
-                return _PayloadPlan(transport, codec, codec, payload_type, packets)
-        elif self._media_key is not None:
+                # Final, exactly as the MPEG-PS refusal is: falling through would
+                # answer the cached sets a line later and promise a clean picture
+                # the refused key can never deliver.
+                return _PayloadPlan(transport, _MPEG_PS_DEMUXER, None, None, packets)
+            self._remember_parameter_sets(packets, codec, payload_type)
+            return _PayloadPlan(transport, codec, codec, payload_type, packets)
+        if self._media_key is not None:
             # An encrypted H.264 SPS cannot name its codec -- its profile byte is body,
             # and encrypted -- so the clear detection above found nothing. The key
             # decides: the candidate whose sets read once decrypted is the codec.
@@ -974,14 +995,17 @@ class CloudSession:
             units = []
             rest = decrypted
             while (unit := _annex_b_head(rest)) is not None:
+                # Advance before deciding anything about the unit: the decision's
+                # `continue` must not skip the advance, or an unreadable set would
+                # pin this loop on its own bytes forever.
+                start = rest.find(_START_CODE)
+                rest = rest[start + len(unit) + len(_START_CODE) :]
                 if _detect_parameter_set(unit) == candidate:
                     if candidate == HEVC:
                         kind = self._hevc_set_kind(unit)
                         if kind is None or unit_problem(kind, unit) is not None:
                             continue
                     units.append(unit)
-                start = rest.find(_START_CODE)
-                rest = rest[start + len(unit) + len(_START_CODE) :]
             if not units:
                 continue
             # The payload type has to be the one that carried the sets -- a plurality
@@ -1208,7 +1232,7 @@ class CloudSession:
             # downstream; without one the stream is unusable and the message names the
             # setting and the option that fixes it.
             if self._media_key is None:
-                raise PyEzvizError(
+                raise SessionConfigurationError(
                     "Received an encrypted VTM stream packet, and no media key is "
                     "configured: turn Video Encryption off for this camera in the EZVIZ "
                     "app, or enable decrypt_encrypted_video so the bridge can fetch and "
@@ -1360,8 +1384,11 @@ class CloudSession:
                         ps_inspector, self._inspect_bodies(self._inspect_decryptor, (body,))
                     )
                     sinks.feed(body)
-        except (BrokenPipeError, ConnectionResetError):
-            # FFmpeg is gone; the reader side reports why the session ended.
+        except BrokenPipeError:
+            # FFmpeg is gone; the reader side reports why the session ended. A
+            # ConnectionResetError is not this clause's business: it is the camera
+            # dropping the connection, and it goes to the error record so the hub
+            # can classify it as a camera-side ending, not a clean one.
             return
         except Exception as err:  # noqa: BLE001 - handed to run() to raise in its thread
             # A shut-down socket surfaces here as an OSError or a DeviceException. That
@@ -1389,9 +1416,9 @@ class CloudSession:
             if depacketizer is not None:
                 self._finish_depacketizer(depacketizer)
                 self._report_audio(audio_depacketizer, plan)
-            # EOF for FFmpeg, which is what ends a session that stopped on its own. With the
-            # video queue the descriptor is already closed above; stdin's own close raises
-            # EBADF on the file object it still owns, which is what the suppression is for.
+            # EOF for FFmpeg, which is what ends a session that stopped on its own. With
+            # the video queue the wrapper is already closed above and this close is the
+            # same idempotent one; without it, this is the only close there is.
             with suppress(OSError):
                 stdin.close()
 

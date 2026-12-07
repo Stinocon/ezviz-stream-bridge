@@ -19,9 +19,11 @@ battery updates, not the streams. What it does:
   dying over it: the poll carries the motion and the next login migrates;
 - one status poll per interval: battery, switches and the rest, and the motion
   itself -- the status carries `Motion_Trigger`, the same sixty-second-fresh
-  signal the official integration's sensor ran on. An interval at or under
-  sixty seconds catches every alarm; thirty gives the motion the latency that
-  sensor always had.
+  signal the official integration's sensor ran on. That window is exactly
+  sixty seconds, so the poll has to sit clearly inside it: the default is
+  thirty, and the next poll is scheduled from the pass's own start, so the
+  request's duration never stretches the interval into the window it was
+  supposed to catch.
 
 Local-only is not on offer for these cameras: the push and the status come from
 the same cloud the video does, and `docs/investigation.md` is the record of why
@@ -41,7 +43,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import queue
+import os
+import secrets
 import signal
 import sys
 import threading
@@ -52,7 +55,11 @@ from typing import Any
 
 import paho.mqtt.client as mqtt
 from pyezvizapi.client import EzvizClient
-from pyezvizapi.exceptions import EzvizAuthTokenExpired, EzvizPushFatalError
+from pyezvizapi.exceptions import (
+    EzvizAuthTokenExpired,
+    EzvizPushFatalError,
+    PyEzvizError,
+)
 
 from . import __version__
 from .config import (
@@ -166,7 +173,11 @@ class Telemetry:
         self._last_push_poll_at = -PUSH_POLL_DEBOUNCE
         self._poll_soon = False
         # Commands validated on the broker's thread, applied on the main thread.
-        self._commands: queue.Queue[tuple[str, Callable[[CloudCameras], Any]]] = queue.Queue()
+        # Keyed by (serial, entity): a repeated command replaces the one it
+        # repeats, so a burst of toggles on one entity is one cloud request,
+        # not a queue of them all asking for the same thing.
+        self._commands: dict[tuple[str, str], tuple[str, Callable[[CloudCameras], Any]]] = {}
+        self._commands_lock = threading.Lock()
 
     def start(self) -> None:
         """Retire discovery this bridge no longer owns, then poll every camera once,
@@ -220,13 +231,21 @@ class Telemetry:
         switch = switch_command(key, command)
         if switch is not None:
             switch_type, enable = switch
-            self._commands.put((serial, lambda c: c.set_switch(serial, switch_type, enable)))
+            with self._commands_lock:
+                self._commands[(serial, key)] = (
+                    serial,
+                    lambda c: c.set_switch(serial, switch_type, enable),
+                )
             return
 
         if key == "alarm_sound_mod":
             code = sound_mode_command(command)
             if code is not None:
-                self._commands.put((serial, lambda c: c.set_sound_mode(serial, code)))
+                with self._commands_lock:
+                    self._commands[(serial, key)] = (
+                        serial,
+                        lambda c: c.set_sound_mode(serial, code),
+                    )
                 return
 
         _LOGGER.warning("Ignored a command I cannot run: %s <- %r", topic, payload)
@@ -241,25 +260,32 @@ class Telemetry:
             self._poll_all()
 
     def _apply_commands(self) -> None:
-        """Run what the broker thread queued, oldest first."""
-        while True:
-            try:
-                serial, action = self._commands.get_nowait()
-            except queue.Empty:
+        """Run one queued command, oldest first, at most one a pass.
+
+        A command is a cloud round-trip followed by a repoll, and this runs on
+        the loop's thread, where motion expiry and the publish cadence wait
+        behind it: one a pass bounds the cost to what a one-second tick absorbs,
+        and what waits, waits a second.
+        """
+        with self._commands_lock:
+            if not self._commands:
                 return
-            # Run a camera command, then republish what the camera actually
-            # reports. The repoll is the point: a command the camera refused
-            # shows up as the state it already had, and the toggle in the UI
-            # snaps back to the truth.
-            try:
-                action(self._client)
-            except Exception as err:  # noqa: BLE001
-                if session_rejected(err):
-                    # Same rule as the poll: never swallow the one error the
-                    # supervisor knows how to fix.
-                    raise
-                _LOGGER.warning("Camera %s: command failed (%s).", serial, err)
-            self._poll_serial(serial)
+            # Insertion order is the order the broker delivered in.
+            key = next(iter(self._commands))
+            serial, action = self._commands.pop(key)
+        # Run a camera command, then republish what the camera actually
+        # reports. The repoll is the point: a command the camera refused
+        # shows up as the state it already had, and the toggle in the UI
+        # snaps back to the truth.
+        try:
+            action(self._client)
+        except Exception as err:  # noqa: BLE001
+            if session_rejected(err):
+                # Same rule as the poll: never swallow the one error the
+                # supervisor knows how to fix.
+                raise
+            _LOGGER.warning("Camera %s: command failed (%s).", serial, err)
+        self._poll_serial(serial)
 
     def _expire_motion(self) -> None:
         """Turn off the motion entities whose window has closed.
@@ -284,6 +310,12 @@ class Telemetry:
 
     def _poll_all(self) -> None:
         """One status pass: one account fetch, every camera out of it."""
+        # Scheduled from the pass's own start, not its end: the request's
+        # duration must not stretch the interval, or a slow cloud would let
+        # each pass start later than the one before until the interval that
+        # was meant to sit inside the alarm's sixty-second window no longer
+        # did.
+        started = self._now()
         try:
             statuses = self._client.status_all(self.serials)
         except Exception as err:  # noqa: BLE001
@@ -301,7 +333,7 @@ class Telemetry:
         self._publish([push_discovery_message(self._discovery_prefix)])
         for serial in sorted(self.serials):
             self._publish_status(serial, statuses.get(serial))
-        self._next_poll_at = self._now() + self._poll_interval
+        self._next_poll_at = started + self._poll_interval
 
     def _poll_serial(self, serial: str) -> None:
         """Republish one camera, used after a command touched it."""
@@ -466,9 +498,11 @@ def main(argv: list[str] | None = None) -> int:
             # start.
             on_token_updated=_TokenSaver(args.token_file),
         )
-    except (EzvizAuthTokenExpired, EzvizPushFatalError) as err:
-        # The construction itself validates the channel-99 identity, and a
-        # token that cannot pass it is one only a fresh login replaces.
+    except (EzvizAuthTokenExpired, EzvizPushFatalError, PyEzvizError) as err:
+        # The construction itself validates the channel-99 identity and the
+        # saved push state, and a token that cannot pass either is one only a
+        # fresh login replaces -- dying as a generic crash would have the
+        # supervisor restart this process on the same dead token, forever.
         _LOGGER.warning(
             "The stored EZVIZ session cannot be used (%s): exiting for a fresh login.", err
         )
@@ -723,8 +757,12 @@ def _shutdown(broker: mqtt.Client, telemetry: Telemetry, push: Any) -> None:
     for serial in telemetry.serials:
         broker.publish(f"ezviz/{serial}/availability", OFFLINE, retain=True)
     broker.publish(BRIDGE_AVAILABILITY_TOPIC, OFFLINE, retain=True)
-    broker.loop_stop()
+    # Disconnect first, loop_stop after: the network loop is what flushes the
+    # goodbyes just published and carries the DISCONNECT out. Stopping it
+    # first would strand them in the queue, and the broker would learn of the
+    # exit only from the last will -- which covers the bridge, not the cameras.
     broker.disconnect()
+    broker.loop_stop()
     if push is None:
         return
     try:
@@ -807,9 +845,24 @@ def _connect_broker(
         client: mqtt.Client,
         _userdata: Any,
         _flags: Any,
-        _reason_code: Any,
+        reason_code: Any,
         _properties: Any,
     ) -> None:
+        if getattr(reason_code, "is_failure", False):
+            # The broker answered, and the answer was no: bad credentials, an
+            # ACL refusal, a version the broker will not speak. paho would
+            # retry the same refused handshake forever and the loop would
+            # only ever say "connection down" -- this says why, and hands the
+            # restart policy to the supervisor, which answers the same way it
+            # answers an unreachable broker. The callback runs on the network
+            # thread, where a plain exit only ends the thread: _exit is what
+            # ends the process.
+            _LOGGER.error(
+                "The MQTT broker refused the connection (%s): check the broker "
+                "address and the add-on's MQTT credentials.",
+                reason_code,
+            )
+            os._exit(1)  # noqa: PLW0210 - the network thread is not the main one
         client.publish(BRIDGE_AVAILABILITY_TOPIC, ONLINE, retain=True)
         # One subscription covers every camera and every entity, current or
         # future: the command topics all share the ezviz/<serial>/<entity>/set shape.
@@ -841,7 +894,7 @@ def _connect_broker(
 
 def _client_suffix() -> str:
     """A broker-unique suffix, so two add-on instances never collide on one broker."""
-    return f"{int(time.time())}-{id(object()) & 0xFFFF:x}"
+    return f"{int(time.time())}-{secrets.token_hex(4)}"
 
 
 if __name__ == "__main__":

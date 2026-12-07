@@ -125,8 +125,13 @@ _SWITCH_BY_KEY = {
     "privacy": DeviceSwitchType.PRIVACY,
 }
 
-# The sound modes a camera can be set to; UNKNOWN (-1) is a reading, not a choice.
-_SOUND_MODES = {mode.name: mode.value for mode in SoundMode if mode.value >= 0}
+# The sound modes a camera can be set to: only the three the cloud's own
+# `alarm_sound` endpoint accepts (its whitelist is 0, 1, 2 -- anything else it
+# refuses). CUSTOM(3) and PLAN(4) exist in the library's inventory, but offering
+# them would be offering two options that fail on every command. UNKNOWN (-1) is
+# a reading, not a choice, and no more belongs in a select's options than in its
+# commands.
+_SOUND_MODES = {mode.name: mode.value for mode in SoundMode if mode.value in (0, 1, 2)}
 
 
 def alert_serial(decoded: Mapping[str, Any], serials: set[str]) -> str | None:
@@ -322,7 +327,14 @@ def state_messages(status: Mapping[str, Any], *, motion_active: bool) -> list[Pu
             continue
         topics[entity.key] = _payload(value)
     if "alarm_sound_mod" in status:
-        topics["alarm_sound_mod"] = str(status["alarm_sound_mod"])
+        mode = str(status["alarm_sound_mod"])
+        # A reading the select cannot represent -- the library's UNKNOWN, or an
+        # inventory mode the cloud's whitelist refuses -- is not published at
+        # all: a select state outside its own options makes Home Assistant
+        # warn on every poll, and an absent state says "unknown" more honestly
+        # than a wrong one.
+        if mode in _SOUND_MODES:
+            topics["alarm_sound_mod"] = mode
 
     switches = status.get("switches") or {}
     for key, switch in _SWITCH_BY_KEY.items():

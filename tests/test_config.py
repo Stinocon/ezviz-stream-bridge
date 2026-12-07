@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
 
 import pytest
 
@@ -311,7 +312,9 @@ def test_telemetry_defaults_to_off_and_documented_defaults() -> None:
     assert config.mqtt_username == ""
     assert config.mqtt_password == ""
     assert config.mqtt_discovery_prefix == "homeassistant"
-    assert config.telemetry_poll_interval == 60.0
+    # Thirty, not the alarm window's sixty: a poll at exactly the window's
+    # length misses every alarm its own latency pushes past the window.
+    assert config.telemetry_poll_interval == 30.0
     assert config.motion_off_delay == 60.0
 
 
@@ -363,3 +366,35 @@ def test_a_bad_telemetry_poll_interval_is_rejected(value: object) -> None:
 def test_a_bad_motion_off_delay_is_rejected(value: object) -> None:
     with pytest.raises(ConfigError, match="motion_off_delay"):
         BridgeConfig.from_options(_options(mqtt_host="core-mosquitto", motion_off_delay=value))
+
+
+def test_a_non_ascii_serial_is_rejected() -> None:
+    """Regression: isalnum() alone accepted the letters Python counts as letters.
+
+    A serial like "ÄÖÜ1" passed validation and failed later as an opaque cloud
+    error -- the outcome the check exists to prevent. Serials are ASCII.
+    """
+    with pytest.raises(CameraConfigError, match="does not look like a serial"):
+        BridgeConfig.from_options(_options(cameras=[{"serial": "ÄÖÜ1"}]))
+
+
+def test_the_password_never_appears_in_a_repr() -> None:
+    """The config is one debug log line away from the file users are asked to paste."""
+    config = BridgeConfig.from_options(_options(password="hunter2"))  # noqa: S106 - a fixture value
+
+    assert "hunter2" not in repr(config)
+
+
+def test_an_options_file_that_is_not_utf8_is_a_config_error_not_a_traceback(
+    tmp_path: Path,
+) -> None:
+    """Regression: undecodable option bytes used to escape as UnicodeDecodeError.
+
+    The file is documented as hand-editable; an editor that saved it in the
+    wrong encoding is a mistake to be named, not a stack trace.
+    """
+    path = tmp_path / "options.json"
+    path.write_bytes(b"\xff\xfe{\x00}")
+
+    with pytest.raises(ConfigError, match="not valid UTF-8"):
+        load_options(path)

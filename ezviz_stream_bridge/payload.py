@@ -164,8 +164,12 @@ def _why_not_served(
     after the moment the session stopped looking -- and that is enough, because it is what decides
     whether raising the window is the fix or a number changed for nothing.
     """
-    if audio_window <= 0 or window_closed_at is None:
+    if audio_window <= 0:
         return "the audio path is off (audio_window 0)"
+    if window_closed_at is None:
+        # Kept separate from the line above because the two facts differ: the
+        # window was configured, and the session never opened it at all.
+        return "the audio window never opened"
     if first_at > window_closed_at:
         return f"it started after the {audio_window:g}s audio window closed"
     return f"it started before the {audio_window:g}s audio window closed"

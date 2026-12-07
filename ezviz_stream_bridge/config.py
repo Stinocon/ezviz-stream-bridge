@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -35,11 +35,12 @@ DEFAULT_REGION = "apiieu.ezvizlife.com"
 # The telemetry timing defaults, named once and shared by the dataclass, the
 # option parser and the telemetry CLI: a bare 300.0 or 60.0 in each of the three
 # is three copies that drift apart on the first edit.
-# Sixty seconds, not the old three hundred: the poll is the motion source that
-# actually delivers (the push channel has not, on this account -- Finding 13),
-# and `Motion_Trigger` is only true while an alarm is inside its sixty-second
-# window. A poll slower than the window misses most alarms outright.
-TELEMETRY_POLL_INTERVAL_DEFAULT = 60.0
+# Thirty seconds, not the sixty that was here before: `Motion_Trigger` is only
+# true while an alarm is inside its sixty-second window, and a poll at exactly
+# the window's length only catches an alarm when the pass's own latency -- the
+# request's duration, the tick's quantisation -- happens to be zero. Thirty
+# keeps the poll clearly inside the window with the motion's latency unchanged.
+TELEMETRY_POLL_INTERVAL_DEFAULT = 30.0
 MOTION_OFF_DELAY_DEFAULT = 60.0
 
 
@@ -85,8 +86,11 @@ class BridgeConfig:
         "motion_off_delay": MOTION_OFF_DELAY_DEFAULT,
     }
 
+    # The account password and the broker password are the two credentials this
+    # dataclass carries; neither may appear in a repr, and a repr is only ever
+    # one debug log line away from the file users are asked to paste.
     username: str
-    password: str
+    password: str = field(repr=False)
     region: str
     cameras: tuple[CameraConfig, ...]
     log_level: str
@@ -113,7 +117,7 @@ class BridgeConfig:
     mqtt_host: str = ""
     mqtt_port: int = 1883
     mqtt_username: str = ""
-    mqtt_password: str = ""
+    mqtt_password: str = field(default="", repr=False)
     mqtt_discovery_prefix: str = "homeassistant"
     # Seconds between two status polls of every camera. The poll carries the
     # motion too -- `Motion_Trigger` in the status is only true for the sixty
@@ -315,10 +319,12 @@ class BridgeConfig:
         if not serial:
             raise CameraConfigError(f"camera #{index + 1} has no serial.")
 
-        # Serials are uppercase letters and digits. Rejecting the rest here catches the
-        # common mistake of pasting the verification code (or a whole URL) into the
-        # field, which would otherwise surface as an opaque cloud error per camera.
-        if not serial.isalnum():
+        # Serials are uppercase ASCII letters and digits -- isalnum() alone
+        # would accept the non-ASCII look-alikes Python counts as letters.
+        # Rejecting the rest here catches the common mistake of pasting the
+        # verification code (or a whole URL) into the field, which would
+        # otherwise surface as an opaque cloud error per camera.
+        if not (serial.isascii() and serial.isalnum()):
             raise CameraConfigError(
                 f"{serial!r} does not look like a serial: expected letters and digits "
                 "only. The serial is on the device label, not the 6-letter verification code."
@@ -358,6 +364,11 @@ def load_options(path: Path) -> dict[str, Any]:
         raise ConfigError(f"options file {path} does not exist.") from err
     except OSError as err:
         raise ConfigError(f"cannot read options file {path}: {err}") from err
+    except ValueError as err:
+        # Bytes that are not UTF-8 raise UnicodeDecodeError, a ValueError: the
+        # file is documented as hand-editable, and a non-UTF-8 editor save is a
+        # configuration mistake to be named, not a stack trace.
+        raise ConfigError(f"options file {path} is not valid UTF-8: {err}") from err
 
     try:
         options = json.loads(text)

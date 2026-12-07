@@ -90,6 +90,12 @@ def write_owner_only(path: Path, text: str) -> None:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             owned = True  # from here the with owns the descriptor
             handle.write(text)
+            # fsync before the rename: on power loss a rename can otherwise be
+            # durable while its data is not, and the next start would read a
+            # zero-length file back. The session in memory is worth exactly as
+            # much as the one on the disk.
+            handle.flush()
+            os.fsync(handle.fileno())
     except BaseException:
         # A partial write must not leave a tmp behind (the next write's O_EXCL
         # would refuse to reuse it, and one per failure would pile up) nor leak
@@ -111,7 +117,9 @@ def read_token_file(path: Path) -> dict[str, Any] | None:
     """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
+        # ValueError covers both a broken JSON document and bytes that are not
+        # UTF-8: either way there is no usable session in the file.
         return None
     if isinstance(data, dict) and data.get("session_id"):
         return data
@@ -329,9 +337,12 @@ class TokenStore:
             data = json.loads(self._path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return None
-        except (OSError, json.JSONDecodeError) as err:
+        except (OSError, ValueError) as err:
             # A truncated token file is not worth a hard failure: a fresh login
             # recovers, and refusing to start would need a manual delete to fix.
+            # ValueError, not just JSONDecodeError: a file that is not UTF-8 at
+            # all raises UnicodeDecodeError, which is a ValueError too, and it
+            # must land here rather than brick the start-up loop.
             _LOGGER.warning("Ignoring unreadable token file %s: %s", self._path, err)
             return None
 
@@ -355,7 +366,14 @@ class TokenStore:
         ones that came second would fail for a reason the file no longer shows.
         """
         client = EzvizClient(
-            token=dict(token), url=self._region, feature_code=stored_feature_code(token)
+            # The copy is load-bearing: pyezvizapi mutates the mapping it is
+            # given, and `_keep_renewal` tells a renewal from a no-op by
+            # comparing the client's token against the stored one. Handing the
+            # client the stored mapping itself would make the two always equal
+            # and silently stop the renewals being written back.
+            token=dict(token),
+            url=self._region,
+            feature_code=stored_feature_code(token),
         )
         try:
             return self._works_with_client(token, client)
@@ -434,16 +452,17 @@ class TokenStore:
         # and only then the code would make the cloud email a fresh code -- and a
         # fresh code can retire the one the user is holding.
         code = self._mfa_code.strip()
-        try:
-            sms_code: int | None = int(code) if code else None
-        except ValueError as err:
+        if code and not (code.isascii() and code.isdigit()):
             # The wrong value itself is not repeated back: it is authentication
             # material, and the log is the one place users are asked to paste.
             raise MfaRequiredError(
                 "mfa_code is not the number from EZVIZ's email: put the code the "
                 "account emailed you in the add-on's mfa_code option, or clear the "
                 "option if this account does not use two-factor."
-            ) from err
+            )
+        # The code travels as the string it is: the cloud's codes keep their
+        # leading zeros, and an int() here would silently refuse a tenth of them.
+        sms_code: str | None = code or None
         self._attempt_login(client, sms_code)
 
         # The migration can fail on a client whose token it has already
@@ -454,7 +473,16 @@ class TokenStore:
         # usable for everything or replaced; never written half-migrated.
         plain = client.export_token()
         migrated = self._migrate_channel99(client, sms_code)
-        self._write(client.export_token() if migrated else plain)
+        try:
+            self._write(client.export_token() if migrated else plain)
+        except OSError as err:
+            # Not a session problem: a retry would spend a full fresh login on
+            # a disk that will refuse it the same way, at the supervisor's own
+            # cadence. Stopping says what is wrong and waits for a hand.
+            raise UserActionRequiredError(
+                f"Logged in, but the session could not be stored in {self._path} "
+                f"({err}): fix the storage and restart the add-on."
+            ) from err
         if code:
             _LOGGER.info(
                 "Logged in to EZVIZ with the verification code: clear the mfa_code "
@@ -463,7 +491,7 @@ class TokenStore:
         else:
             _LOGGER.info("Logged in to EZVIZ.")
 
-    def _attempt_login(self, client: EzvizClient, sms_code: int | None) -> None:
+    def _attempt_login(self, client: EzvizClient, sms_code: str | None) -> None:
         """The login itself, with every failure translated into its policy."""
         try:
             if sms_code is None:
@@ -522,7 +550,7 @@ class TokenStore:
             "in the add-on's mfa_code option, then restart."
         )
 
-    def _migrate_channel99(self, client: EzvizClient, sms_code: int | None) -> bool:
+    def _migrate_channel99(self, client: EzvizClient, sms_code: str | None) -> bool:
         """Migrate this fresh login to the channel-99 push profile, best-effort.
 
         pyezvizapi 2.x serves push only through channel-99, and the push client

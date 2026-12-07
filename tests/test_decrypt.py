@@ -587,3 +587,53 @@ def test_a_private_stream_pes_is_bounded_by_its_length_not_scanned_inside() -> N
     ps_encrypted = PACK + _private_pes(noise) + PACK + _pes(_annexb(units, 2))
 
     assert decrypt_ps(ps_encrypted, KEY) == ps_clear
+
+
+def test_an_endless_zero_run_inside_a_nal_cannot_grow_the_hold_without_bound() -> None:
+    """Regression: a stream of zeros with no start code used to grow `_held` forever.
+
+    The walk holds whatever may still become a start code, and a corrupt or
+    hostile stream can end every feed in zeros while a NAL is open: the hold
+    now carries the same kind of bound its sibling buffers have, and bytes that
+    cannot be a legitimate hold go out as they arrived instead of piling up.
+    """
+    decryptor = NalBodyDecryptor(KEY, nalu_header_size=2)
+    out = bytearray()
+    out += decryptor.feed(DELIM + b"\x40\x01")  # the NAL opens
+    for _ in range(100):
+        out += decryptor.feed(b"\x00" * 4096)
+
+    # The zeros were emitted, not held: the buffer stayed bounded. The flush
+    # may return the two trailing zeros of a start code that never came -- it
+    # must not return the stream.
+    assert len(out) >= 100 * 4096
+    assert len(decryptor.flush()) < 16
+
+
+def test_a_partial_block_still_waits_for_its_second_half() -> None:
+    """The bound must not cost the legitimate case: a short tail stays held."""
+    decryptor = NalBodyDecryptor(KEY, nalu_header_size=2)
+    out = decryptor.feed(DELIM + b"\x40\x01" + b"\x55" * 8)
+
+    assert out == DELIM + b"\x40\x01"
+    assert decryptor._held == b"\x55" * 8
+
+
+def test_flush_emits_the_nal_tail_before_the_walkers_pending_bytes() -> None:
+    """Regression: the teardown once inverted the two holds.
+
+    The NAL's held bytes belong to the video payload the walk was inside --
+    earlier in the stream than the packet bytes that came after it -- and a
+    flush that returned the walker's pending first wrote them outside the
+    packet they belonged to.
+    """
+    body_tail = b"\x41\x42\x43\x44\x45"  # a partial AES block, held by the NAL
+    nal = START + b"\x26\x01" + _encrypt_body(b"\x55" * 16) + body_tail
+    decryptor = PsVideoDecryptor(KEY)
+    decryptor.feed(PACK + _pes(nal))
+    # An unbounded PES header with no payload behind it: the walker holds it.
+    decryptor.feed(b"\x00\x00\x01\xe0\x00\x00")
+
+    tail = decryptor.flush()
+    assert tail.startswith(body_tail), "the NAL's held bytes must come first"
+    assert tail.endswith(b"\x00\x00\x01\xe0\x00\x00"), "the pending tail must come last"

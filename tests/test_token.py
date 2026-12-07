@@ -30,6 +30,7 @@ from ezviz_stream_bridge.token import (
     TokenStore,
     UserActionRequiredError,
     _http_status,
+    read_token_file,
     session_rejected,
     stored_feature_code,
 )
@@ -406,7 +407,7 @@ def test_a_configured_code_goes_straight_into_the_login(
 
     store.ensure()
 
-    assert client.login_codes == (123456,)
+    assert client.login_codes == ("123456",)
     assert json.loads(store.path.read_text())["session_id"] == "from-login"
 
 
@@ -453,7 +454,7 @@ def test_a_leftover_code_is_sent_but_does_not_block_the_login(
 
     store.ensure()
 
-    assert client.login_codes == (123456,)
+    assert client.login_codes == ("123456",)
     assert json.loads(store.path.read_text())["session_id"] == "from-login"
 
 
@@ -597,7 +598,7 @@ def test_a_fresh_login_migrates_to_the_channel99_push_profile(
 
     store.ensure()
 
-    assert client.channel99_calls == (123456,)
+    assert client.channel99_calls == ("123456",)
     assert json.loads(store.path.read_text())["push_profile"] == "android-channel99"
 
 
@@ -772,3 +773,37 @@ def test_a_session_the_cloud_refused_is_never_covered_by_a_recent_check(
 
     # Two checks despite the second starting moments after the first.
     assert client.sessions_closed == 2
+
+
+def test_a_code_with_leading_zeros_travels_unchanged(
+    tmp_path: Path, client: type[_Client]
+) -> None:
+    """Regression: an int() conversion used to strip the zeros the cloud issued.
+
+    A code whose first digit is a zero -- about one in ten -- was sent back as a
+    different number and refused with a message that blamed the user's code. The
+    library keeps strings as they are; the store now hands it the string.
+    """
+    client.fail_with = EzvizAuthTokenExpired()
+    client.plain_login_error = EzvizAuthVerificationCode("MFA enabled on account.")
+    store = _mfa_store(tmp_path / "ezviz_token.json", mfa_code="012345")
+    _dead_token(store.path)
+
+    store.ensure()
+
+    assert client.login_codes == ("012345",)
+
+
+def test_a_token_file_that_is_not_utf8_is_ignored(tmp_path: Path) -> None:
+    """Regression: undecodable bytes once escaped the reader's handler.
+
+    UnicodeDecodeError is a ValueError, not an OSError, and a bit-rotted or
+    binary token file used to brick the start-up loop until the file was
+    deleted by hand -- the exact outcome the recovery path exists to prevent.
+    """
+    path = tmp_path / "ezviz_token.json"
+    path.write_bytes(b'\xff\xfe{"session_id": "junk"}')
+    assert read_token_file(path) is None
+
+    store = _mfa_store(path)
+    assert store._load() is None  # noqa: SLF001 - the recovery path is the test

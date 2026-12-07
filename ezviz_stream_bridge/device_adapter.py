@@ -15,6 +15,8 @@ from pyezvizapi.constants import DeviceSwitchType
 from pyezvizapi.devices.camera import EzvizCamera
 from pyezvizapi.devices.factory import camera_status
 
+from .token import session_rejected
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -47,10 +49,29 @@ class CloudCameras:
     def __init__(self, client: Any) -> None:
         self._client = client
         self._devices: dict[str, dict[str, Any]] = {}
+        # A serial that is not on the account fails forever, and the poll would
+        # otherwise say so every pass: once per serial is the whole diagnosis.
+        self._missing_warned: set[str] = set()
 
     def status(self, serial: str) -> dict[str, Any] | None:
-        """One camera's status, for the repoll after a command touched it."""
-        return self.status_all({serial}).get(serial)
+        """One camera's status, for the repoll after a command touched it.
+
+        `get_device_infos(serial)` prices the repoll at that camera's page
+        alone, not at the whole account's page list: one camera's worth of
+        cloud for one camera's refresh.
+        """
+        try:
+            infos = self._client.get_device_infos(serial)
+        except Exception as err:  # noqa: BLE001 - the caller classifies it
+            if session_rejected(err):
+                raise
+            _LOGGER.warning("Camera %s: its status could not be read (%s).", serial, err)
+            return None
+        device = infos.get(serial) if isinstance(infos, dict) else None
+        if not isinstance(device, dict) or not device:
+            self._warn_missing(serial)
+            return None
+        return self._status_of(serial, device)
 
     def status_all(self, serials: set[str]) -> dict[str, dict[str, Any] | None]:
         """Every asked-for camera's status, out of ONE account fetch.
@@ -60,7 +81,8 @@ class CloudCameras:
         camera on every pass. `refresh=True` also refreshes the alarm list per
         camera, which is what keeps the last-alarm fields current between
         pushes -- and what lets a push-less window still see an alarm that
-        happened while nothing was listening.
+        happened while nothing was listening. One camera that fails does not
+        fail the pass for the others: it goes offline on its own.
         """
         infos = self._client.get_device_infos()
         statuses: dict[str, dict[str, Any] | None] = {}
@@ -69,13 +91,10 @@ class CloudCameras:
             if not isinstance(device, dict) or not device:
                 # A serial that is not on the account fails forever; the telemetry
                 # marks it offline and moves on, same as a camera that went away.
-                _LOGGER.warning("Serial %s is not on this EZVIZ account.", serial)
+                self._warn_missing(serial)
                 statuses[serial] = None
                 continue
-            self._devices[serial] = dict(device)
-            statuses[serial] = camera_status(
-                self._client, serial, dict(device), refresh=True, latest_alarm=None
-            )
+            statuses[serial] = self._status_of(serial, device)
         return statuses
 
     def set_switch(self, serial: str, switch: DeviceSwitchType, enable: bool) -> bool:
@@ -83,6 +102,31 @@ class CloudCameras:
 
     def set_sound_mode(self, serial: str, code: int) -> bool:
         return self._camera(serial).alarm_sound(code)
+
+    def _status_of(self, serial: str, device: dict[str, Any]) -> dict[str, Any] | None:
+        """One camera's status out of its device mapping, isolated from its siblings.
+
+        The alarm-list refresh is a per-camera cloud request of its own, so its
+        failure is a per-camera fact: swallowed here (minus the rejected-session
+        error, which the caller answers with a fresh login) it costs this camera
+        its update, not every camera on the account its availability.
+        """
+        self._devices[serial] = dict(device)
+        try:
+            return camera_status(
+                self._client, serial, dict(device), refresh=True, latest_alarm=None
+            )
+        except Exception as err:  # noqa: BLE001
+            if session_rejected(err):
+                raise
+            _LOGGER.warning("Camera %s: its status could not be read (%s).", serial, err)
+            return None
+
+    def _warn_missing(self, serial: str) -> None:
+        if serial in self._missing_warned:
+            return
+        self._missing_warned.add(serial)
+        _LOGGER.warning("Serial %s is not on this EZVIZ account.", serial)
 
     def _camera(self, serial: str) -> EzvizCamera:
         """A command-capable camera object, polling first if this is the first touch."""

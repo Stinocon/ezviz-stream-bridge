@@ -10,8 +10,8 @@ request is sent, and the only way through is the one the message names: the
 `media_key_code` option, filled with the code from that email -- which the guard never
 stands in front of, because the code expires in minutes and answers the email the guard
 exists for. A failure that sends no email (the cloud unreachable, the camera asleep)
-un-latches again: it is a hiccup, not a refusal, and the next restart must be allowed
-to retry it.
+puts the guard back the way it was: it is a hiccup, not a refusal, and the next restart
+must be allowed to retry it.
 
 The keys are bearer credentials for the camera's video: the file is written owner-only
 from the first byte, and neither the keys nor the code are ever logged.
@@ -22,7 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -30,6 +30,8 @@ from pathlib import Path
 from typing import Any
 
 from pyezvizapi.exceptions import EzvizAuthVerificationCode
+
+from .token import write_owner_only
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -39,11 +41,17 @@ CLOUD_KEY_ATTEMPT_INTERVAL = 24 * 3600.0
 
 
 def _as_timestamp(value: Any) -> float | None:
-    """A guard entry as a timestamp, or None when it is absent or corrupt."""
+    """A guard entry as a timestamp, or None when it is absent or corrupt.
+
+    Non-finite values disarmed the guard they were supposed to arm (NaN compares
+    false against every interval), so they count as absent -- the honest failure
+    for a corrupt entry is a retried request, not a permanently open one.
+    """
     try:
-        return float(value)
+        ts = float(value)
     except (TypeError, ValueError):
         return None
+    return ts if math.isfinite(ts) else None
 
 
 def _serial_fingerprint(serial: str) -> str:
@@ -54,29 +62,12 @@ def _serial_fingerprint(serial: str) -> str:
 def _read_json(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
+        # ValueError, not just JSONDecodeError: bytes that are not UTF-8 raise
+        # UnicodeDecodeError, which is a ValueError too. A guard or key file
+        # the store cannot read is an empty one, never a crash on start-up.
         return {}
     return data if isinstance(data, dict) else {}
-
-
-def _write_json_owner_only(path: Path, payload: dict[str, Any]) -> None:
-    """Write a small JSON file owner-only and atomically: the token module's discipline."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.unlink(missing_ok=True)
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    owned = False
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            owned = True
-            handle.write(json.dumps(payload))
-    except BaseException:
-        if not owned:
-            os.close(descriptor)
-        temporary.unlink(missing_ok=True)
-        raise
-    os.chmod(temporary, 0o600)
-    temporary.replace(path)
 
 
 class MediaKeyStore:
@@ -113,7 +104,7 @@ class MediaKeyStore:
                 return code
             keys[serial] = code
             try:
-                _write_json_owner_only(self._path, keys)
+                write_owner_only(self._path, json.dumps(keys))
             except OSError as err:
                 # Stored-or-not, the code is returned: this run can serve the camera
                 # with it, and the next start tries to store it again.
@@ -173,11 +164,14 @@ class MediaKeyStore:
 
             # Latched before every request, code or not, so a crash mid-request cannot
             # turn a restart loop into a cloud-spamming loop, and a refusal answered
-            # with a stale code re-arms the time the owner then has to wait out. A
-            # failure that sends no email removes it again below.
+            # with a stale code re-arms the time the owner then has to wait out. What
+            # was there before the request is remembered: a failure that sends no
+            # email puts it back exactly as it was, so a first attempt that died on
+            # the network does not arm a guard whose day the owner then waits out.
+            previous = attempts.get(fingerprint)
             attempts[fingerprint] = now()
             try:
-                _write_json_owner_only(self._guard_path, attempts)
+                write_owner_only(self._guard_path, json.dumps(attempts))
             except OSError as err:
                 _LOGGER.warning(
                     "Camera %s: the key-fetch guard could not be written (%s); "
@@ -201,30 +195,27 @@ class MediaKeyStore:
                 return None
             except Exception as err:  # noqa: BLE001 - survived, logged and retried
                 # Anything else -- the cloud unreachable, a timeout, the library's HTTP
-                # plumbing -- is a hiccup, not a refusal: nothing was emailed, so a
-                # codeless guard opens again and the next restart may retry. An attempt
-                # that carried a code keeps whatever was latched: erasing an earlier
-                # refusal's latch from behind a stale code would forgive an email the
-                # owner already paid for.
+                # plumbing -- is a hiccup, not a refusal: nothing was emailed, so the
+                # guard goes back to what it was before the request. An earlier
+                # refusal's latch survives that (the email it cost is already paid),
+                # and a first attempt that died on the network arms nothing.
                 _LOGGER.warning(
                     "Camera %s: could not get the media key (%s); will try again on the "
                     "next restart.",
                     serial,
                     err,
                 )
-                if code is None:
-                    self._unlatch(fingerprint)
+                self._restore_guard(fingerprint, previous)
                 return None
             if not key or not isinstance(key, str):
                 _LOGGER.warning("Camera %s: the cloud returned no media key.", serial)
-                if code is None:
-                    self._unlatch(fingerprint)
+                self._restore_guard(fingerprint, previous)
                 return None
 
             keys = _read_json(self._path)
             keys[serial] = key
             try:
-                _write_json_owner_only(self._path, keys)
+                write_owner_only(self._path, json.dumps(keys))
             except OSError as err:
                 _LOGGER.error(
                     "Camera %s: the media key could not be stored (%s); it serves this "
@@ -236,13 +227,33 @@ class MediaKeyStore:
             _LOGGER.info("Camera %s: media key stored.", serial)
             return key
 
+    def _restore_guard(self, fingerprint: str, previous: Any) -> None:
+        """Put the guard back the way the request found it.
+
+        A failure that sent no email must not arm the guard: whatever the
+        request overwrote -- an earlier refusal's latch, or nothing -- is what
+        goes back, so the next restart retries a hiccup and still waits out a
+        refusal that cost the owner an email.
+        """
+        if previous is None:
+            self._unlatch(fingerprint)
+            return
+        try:
+            attempts = _read_json(self._guard_path)
+            attempts[fingerprint] = previous
+            write_owner_only(self._guard_path, json.dumps(attempts))
+        except (OSError, ValueError):
+            # Nothing to restore that a writable guard file would not fix, and the
+            # store has to keep working for the cameras whose keys it already holds.
+            pass
+
     def _unlatch(self, fingerprint: str) -> None:
         """Open the guard again: whatever latched it did not end in an email."""
         try:
             attempts = _read_json(self._guard_path)
             if attempts.pop(fingerprint, None) is not None:
-                _write_json_owner_only(self._guard_path, attempts)
-        except OSError:
+                write_owner_only(self._guard_path, json.dumps(attempts))
+        except (OSError, ValueError):
             # Nothing to unlatch that a writable guard file would not fix, and the
             # store has to keep working for the cameras whose keys it already holds.
             pass

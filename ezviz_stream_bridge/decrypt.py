@@ -17,9 +17,12 @@ Two decryptors live here, one per transport:
   video PES payload, in place. A NAL may span several PES packets; the state is kept
   across them, and audio PES packets pass through untouched.
 
-Both are length-preserving: the bytes out are the bytes in, with the leading body blocks
-replaced. That is what lets the decrypted stream keep the camera's own timestamps and
-framing -- FFmpeg is never told anything changed.
+Both decrypt, never re-frame. `NalBodyDecryptor` is length-preserving: the bytes out
+are the bytes in, with the leading body blocks replaced. `PsVideoDecryptor` walks the
+program stream's own packets and may re-split a video PES by up to one AES block until
+the NAL it belongs to completes -- its class docstring owns that detail. What both keep
+is the camera's own timestamps and framing at the packet level: FFmpeg is never told
+anything changed.
 
 The camera encrypts only whole 16-byte blocks, so a body prefix that ends mid-block is
 clear from there on and is passed through: the library's own decryptor leaves a partial
@@ -41,6 +44,13 @@ from .mpeg_ps import _next_system_start, _pes_payload_bounds
 _NAL_ENCRYPTED_PREFIX = 4096
 _AES_BLOCK = 16
 
+# The most a legitimate hold can weigh: a partial block plus the zeros of a
+# delimiter the camera has not finished sending, with margin to spare. The walk
+# below only ever holds a tail whose non-zero run is shorter than a block, so
+# a hold past this is a stream feeding zeros no camera framed -- and the bound
+# is what keeps that stream from growing the hold without limit.
+_HELD_LIMIT = 4 * _AES_BLOCK
+
 _PACK = 0xBA
 _VIDEO_MIN = 0xE0
 _VIDEO_MAX = 0xEF
@@ -52,10 +62,12 @@ def _opens_with_start_code(payload: bytes) -> bool:
     """Whether `payload` begins with an Annex-B start code: two or more zeros then 1.
 
     The number of leading zeros is the delimiter's own business -- Annex-B allows any
-    -- so the scan counts them rather than matching a fixed prefix.
+    -- so the scan counts them rather than matching a fixed prefix. The window is
+    bounded because the payload is: a payload of nothing but zeros decides nothing,
+    and the caller re-asks with whatever the next feed brings.
     """
     zeros = 0
-    for byte in payload[:8]:
+    for byte in payload[:16]:
         if byte == 0:
             zeros += 1
         else:
@@ -168,7 +180,17 @@ class NalBodyDecryptor:
                 work = work[boundary:]
                 self._in_nal = False
                 continue
-            # A partial block that may still grow with the next feed: hold it.
+            # A partial block that may still grow with the next feed: hold it. The
+            # hold is bounded the way every other buffer in this package is: a
+            # legitimate one is a partial block plus a delimiter's zeros, and a
+            # stream that keeps feeding zeros past that is one no camera framed --
+            # what is held goes out as it arrived, undecrypted like the rest of
+            # that garbage, and the next start code starts the walk over.
+            if len(work) > _HELD_LIMIT:
+                out += work
+                self._in_nal = False
+                self._decrypted = 0
+                break
             self._held = work
             break
         return bytes(out)
@@ -314,7 +336,10 @@ class PsVideoDecryptor:
             # that carries no length -- so what it still holds is passed through as it
             # arrived, undecrypted like the rest of that packet, and the buffer stays
             # bounded. Whatever the stream sends next is scanned for start codes afresh.
-            out += bytes(self._pending) + self._nal.flush()
+            # The NAL's held bytes come first: they belong to the payload the walk
+            # was inside, which is earlier in the stream than the packet tail that
+            # never completed -- the same order the bytes arrived in.
+            out += self._nal.flush() + bytes(self._pending)
             self._pending.clear()
         return out
 
@@ -332,8 +357,13 @@ class PsVideoDecryptor:
         return self._nal.flush()
 
     def flush(self) -> bytes:
-        """Whatever the decryptor still holds once the stream has ended."""
-        return self.flush_pending() + self.flush_nal()
+        """Whatever the decryptor still holds once the stream has ended.
+
+        The NAL's held bytes precede the walker's pending tail in stream order:
+        they belong to the video payload the walk was inside, not to the packet
+        bytes that came after it.
+        """
+        return self.flush_nal() + self.flush_pending()
 
     def last_video_pes_is_bounded(self) -> bool:
         """Whether the last video PES the walker transformed carried a length field."""

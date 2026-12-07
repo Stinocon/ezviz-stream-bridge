@@ -18,12 +18,11 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from importlib import metadata
-from pathlib import Path
 from types import FrameType
 
 from pyezvizapi.client import EzvizClient
 
+from . import __version__
 from .config import BridgeConfig, CameraConfig
 from .media_key import MediaKeyStore
 from .token import (
@@ -36,21 +35,6 @@ from .token import (
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-
-def version() -> str:
-    """The version of the running package, read from the metadata it was installed with.
-
-    One home for the number -- pyproject, through the built wheel -- and a log that says
-    it first thing, because a log that cannot name its build sends a diagnosis down the
-    wrong path. A source checkout without the package installed gets `unknown`, which is
-    still an answer.
-    """
-    try:
-        return metadata.version("ezviz-stream-bridge")
-    except metadata.PackageNotFoundError:  # pragma: no cover - the add-on image installs it
-        return "unknown"
-
 
 # Backoff between restarts of the same camera, in seconds.
 FIRST_BACKOFF = 5.0
@@ -108,14 +92,14 @@ class _Proxy:
         return min(FIRST_BACKOFF * 2 ** (self.failures - 1), MAX_BACKOFF)
 
 
-# Where the per-camera media keys and the cloud-request guard live, beside the token.
-DEFAULT_MEDIA_KEYS = Path("/data/ezviz_media_keys.json")
-DEFAULT_MEDIA_KEY_GUARD = Path("/data/ezviz_cloud_key_attempts.json")
-# The MQTT broker credentials for the telemetry process, written fresh at each
-# start. A file and not a flag for the same reason the token is a file: a flag is
-# world-readable in the process table, and this credential opens the very topics
-# that control the camera.
-DEFAULT_MQTT_CREDENTIALS = Path("/data/mqtt_credentials.json")
+# The per-camera media keys, the cloud-request guard and the MQTT broker
+# credentials live BESIDE THE TOKEN -- wherever the token was put, not in a
+# fixed /data the non-add-on deployment may not even have. The names are fixed;
+# the directory is the token file's own, so a --token-file somewhere writable
+# keeps the whole bridge working out of that one directory.
+MEDIA_KEYS_NAME = "ezviz_media_keys.json"
+MEDIA_KEY_GUARD_NAME = "ezviz_cloud_key_attempts.json"
+MQTT_CREDENTIALS_NAME = "mqtt_credentials.json"
 
 
 class Supervisor:
@@ -142,7 +126,14 @@ class Supervisor:
         self._telemetry = _Proxy(camera=None) if config.mqtt_host else None
         self._stopping = False
         self._fatal = False
-        self._media_keys = media_keys or MediaKeyStore(DEFAULT_MEDIA_KEYS, DEFAULT_MEDIA_KEY_GUARD)
+        # The satellite stores ride with the token: deriving them from its file
+        # keeps every writable the bridge owns in one place, and the non-add-on
+        # deployment as functional as /data.
+        beside = token_store.path.parent
+        self._media_keys = media_keys or MediaKeyStore(
+            beside / MEDIA_KEYS_NAME, beside / MEDIA_KEY_GUARD_NAME
+        )
+        self._mqtt_credentials = beside / MQTT_CREDENTIALS_NAME
 
     def run(self) -> int:
         """Supervise until a signal asks for shutdown. Returns a process exit code."""
@@ -150,9 +141,10 @@ class Supervisor:
 
         # The version first, because a log that cannot name the build it came from sends
         # a diagnosis down the wrong path: an operator comparing a log against a release
-        # ends up guessing, and the guess has been wrong once already. It is read from the
-        # installed package's metadata, so the number has one home and this cannot drift.
-        _LOGGER.info("ezviz-stream-bridge %s", version())
+        # ends up guessing, and the guess has been wrong once already. The package's
+        # own `__version__` is the one home for the number, so this cannot drift from
+        # what `--version` prints.
+        _LOGGER.info("ezviz-stream-bridge %s", __version__)
 
         # A consumer reaches the stream at the Home Assistant host IP on the port the
         # add-on publishes in its Network tab -- NOT at an add-on hostname. An earlier
@@ -180,11 +172,15 @@ class Supervisor:
             "battery cameras: a permanent consumer keeps the camera awake and flattens it."
         )
 
-        while not self._stopping:
-            self._reconcile()
-            time.sleep(POLL_INTERVAL)
-
-        self._shutdown()
+        # A fatal login stops the add-on, and the pass that decided it must be
+        # the pass that stops spending: an exception inside the loop reaches
+        # this finally, so the proxies still get their teardown.
+        try:
+            while not self._stopping:
+                self._reconcile()
+                time.sleep(POLL_INTERVAL)
+        finally:
+            self._shutdown()
         return 1 if self._fatal else 0
 
     def _install_signal_handlers(self) -> None:
@@ -203,6 +199,11 @@ class Supervisor:
         if self._telemetry is not None:
             supervised.append(self._telemetry)
         for proxy in supervised:
+            if self._stopping:
+                # A fatal failure stops the add-on mid-pass; the cameras still
+                # ahead of this one must not each spend another login on an
+                # account the first one already said is unusable.
+                return
             if proxy.running:
                 continue
 
@@ -458,7 +459,12 @@ class Supervisor:
         # appears only when there is something to authenticate with.
         if self._config.mqtt_username or self._config.mqtt_password:
             self._write_mqtt_credentials()
-            command += ["--mqtt-credentials-file", str(DEFAULT_MQTT_CREDENTIALS)]
+            command += ["--mqtt-credentials-file", str(self._mqtt_credentials)]
+        else:
+            # Clearing both options must also clear what they wrote: a broker
+            # credential on disk that nothing uses is a credential waiting to
+            # be read, and the options no longer vouch for it.
+            self._mqtt_credentials.unlink(missing_ok=True)
         return command
 
     def _write_mqtt_credentials(self) -> None:
@@ -475,7 +481,7 @@ class Supervisor:
             }
         )
         try:
-            write_owner_only(DEFAULT_MQTT_CREDENTIALS, payload)
+            write_owner_only(self._mqtt_credentials, payload)
         except OSError as err:
             # Not fatal: the telemetry starts without credentials, and its own
             # error on a broker that wants them is the clearer message.

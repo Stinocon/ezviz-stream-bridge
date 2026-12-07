@@ -1123,3 +1123,60 @@ def test_a_push_that_never_connects_publishes_failed_before_the_exit(
 
     assert exit_code == 1
     assert _push_states(recorder) == ["down", "failed"]
+
+
+def test_the_next_poll_is_scheduled_from_the_pass_start_not_its_end() -> None:
+    """Regression: the pass's own duration used to stretch the interval.
+
+    The request to the cloud can take seconds, and scheduling the next poll
+    after it turned the interval into interval-plus-latency -- until a poll
+    meant to sit inside the alarm's sixty-second window no longer did.
+    """
+    telemetry, _, _, clock = _telemetry(poll_interval=30.0)
+
+    class SlowCloud(FakeCameraClient):
+        def status_all(self, serials: set[str]) -> dict[str, dict[str, Any] | None]:
+            clock.advance(12.0)  # the request's own duration
+            return super().status_all(serials)
+
+    telemetry._client = SlowCloud({"BE9999999": _status()})  # noqa: SLF001
+    telemetry.start()
+
+    assert telemetry._next_poll_at == 1030.0  # noqa: SLF001 - 1000 + 30, not 1042
+
+
+def test_a_burst_of_repeated_commands_collapses_to_the_last_one() -> None:
+    """Regression: every queued command used to run, one cloud round-trip each.
+
+    A select toggled twice in a second asked the cloud twice for the same thing;
+    the newest command for an entity is the only one that still matters.
+    """
+    telemetry, _, client, _ = _telemetry()
+    telemetry.start()
+    client.sound_calls.clear()
+
+    telemetry.on_message("ezviz/BE9999999/alarm_sound_mod/set", "SOFT")
+    telemetry.on_message("ezviz/BE9999999/alarm_sound_mod/set", "INTENSE")
+    telemetry.tick()
+    telemetry.tick()
+
+    assert client.sound_calls == [("BE9999999", 1)]
+
+
+def test_commands_apply_one_per_tick_so_a_burst_cannot_stall_the_loop() -> None:
+    """Each command is two cloud round-trips; the loop's cadence outranks the queue."""
+    telemetry, _, client, _ = _telemetry()
+    telemetry.start()
+    client.switch_calls.clear()
+    client.sound_calls.clear()
+
+    telemetry.on_message("ezviz/BE9999999/light/set", "ON")
+    telemetry.on_message("ezviz/BE9999999/alarm_sound_mod/set", "INTENSE")
+
+    telemetry.tick()
+    applied_after_one = len(client.switch_calls) + len(client.sound_calls)
+    telemetry.tick()
+    applied_after_two = len(client.switch_calls) + len(client.sound_calls)
+
+    assert applied_after_one == 1
+    assert applied_after_two == 2

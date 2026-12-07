@@ -157,7 +157,9 @@ def test_discovery_sound_mode_is_a_select() -> None:
     messages = discovery_messages(_status())
 
     select = _discovered(messages, "select/ezviz_BE9999999_alarm_sound_mod/config")
-    assert select["options"] == ["SILENT", "SOFT", "INTENSE", "CUSTOM", "PLAN"]
+    # Only the three the cloud's alarm_sound endpoint accepts: offering the
+    # inventory's CUSTOM or PLAN would be offering commands it always refuses.
+    assert select["options"] == ["SILENT", "SOFT", "INTENSE"]
     assert select["command_topic"] == "ezviz/BE9999999/alarm_sound_mod/set"
     assert select["state_topic"] == "ezviz/BE9999999/alarm_sound_mod"
 
@@ -324,3 +326,17 @@ def test_push_state_is_retained_and_verbatim() -> None:
     assert message.topic == BRIDGE_PUSH_TOPIC
     assert message.payload == "connected"
     assert message.retain is True
+
+
+def test_a_sound_mode_reading_the_select_cannot_show_is_not_published() -> None:
+    """Regression: an out-of-options state made Home Assistant warn every poll.
+
+    The library's UNKNOWN (-1) is a reading, not a choice, and an inventory mode
+    the cloud's whitelist refuses is a state the select cannot represent. An
+    absent state says "unknown" honestly; a wrong one makes noise.
+    """
+    status = _status()
+    status["alarm_sound_mod"] = -1
+    messages = state_messages(status, motion_active=False)
+
+    assert not [m for m in messages if "alarm_sound_mod" in m.topic]

@@ -2760,3 +2760,52 @@ def test_an_encrypted_ps_stream_whose_idr_pes_outlives_the_prefix_still_engages(
     assert HEVC_SPS in es
     assert HEVC_PPS in es
     assert _media_cipher().encrypt(HEVC_VPS[2:18]) not in es
+
+
+def test_a_wrong_media_key_ends_the_session_instead_of_wedging_it(
+    vtm, fake_ffmpeg
+) -> None:
+    """Regression: the wrong-key case used to spin `_decrypt_rtp_prefix` forever.
+
+    The walk's `continue` skipped its own advance, so the exact case the function
+    exists for -- parameter sets that do not read under the stored key -- pinned
+    the run thread on the same bytes at 100% CPU until the add-on was restarted.
+    The advance now precedes the decision, and the refusal is final.
+    """
+    packets = [
+        FakePacket(
+            channel=VtmChannel.ENCRYPTED_STREAM, body=rtp_packet(_encrypted_rtp_nal(unit))
+        )
+        for unit in (HEVC_VPS, HEVC_SPS, HEVC_PPS)
+    ]
+    vtm(packets, silent_after=False)
+    session = CloudSession(
+        object(),
+        "WW1234567",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+        media_key="WRONGKEY",  # noqa: S106 - the point of the test
+    )
+    sink = Sink()
+    thread, errors = run_in_thread(session, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert not thread.is_alive(), "the wrong-key walk never returned"
+    assert errors == []
+
+
+def test_audio_frames_offered_after_close_are_counted_as_dropped() -> None:
+    """Regression: a frame handed over as the pipe closed vanished uncounted.
+
+    `dropped` is the number the session's audio report reads, and it must count
+    every byte that never reached FFmpeg -- including the ones a feed offered
+    after the stall watchdog had already closed the pipe.
+    """
+    read_end, write_end = os.pipe()
+    try:
+        pipe = pipes_module._AudioPipe(write_end)
+        pipe.close()
+        pipe.write(b"abcde")
+        assert pipe.dropped == 5
+    finally:
+        os.close(read_end)
