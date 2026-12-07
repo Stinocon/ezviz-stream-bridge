@@ -35,6 +35,7 @@ from ezviz_stream_bridge.telemetry import (
 )
 from ezviz_stream_bridge.telemetry_model import (
     BRIDGE_AVAILABILITY_TOPIC,
+    BRIDGE_PUSH_TOPIC,
     OFF,
     OFFLINE,
     ON,
@@ -761,6 +762,79 @@ def test_the_loop_runs_without_a_push_when_the_token_is_not_migrated(
     assert ticks["count"] == 3
 
 
+def _push_states(recorder: Recorder) -> list[str]:
+    return [m.payload for m in recorder.messages if m.topic == BRIDGE_PUSH_TOPIC]
+
+
+def test_the_loop_publishes_the_push_state_only_on_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The push's health reaches Home Assistant as one word per transition: the
+    dedup collapses consecutive identical states, so a worker parked on one
+    state costs nothing while an alternating link publishes per change."""
+    telemetry, recorder, _, _ = _telemetry()
+    broker = FakeBroker()
+    monkeypatch.setattr(telemetry_module, "time", FakeTime())
+    push = ScriptedPush(
+        script=[
+            {"state": "connected"},
+            {"state": "retry_wait"},
+            {"state": "connected"},
+        ],
+        signal_after_reads=5,
+    )
+
+    exit_code = telemetry_module._run_until_stopped(telemetry, broker, push)
+
+    assert exit_code == 0
+    assert _push_states(recorder) == ["connected", "down", "connected"]
+
+
+def test_the_loop_publishes_off_once_when_there_is_no_push(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a push the state is `off`, published once: an automation can
+    tell the token has not migrated without reading the process's log, and
+    the word does not repeat itself on every tick."""
+    telemetry, recorder, _, _ = _telemetry()
+    broker = FakeBroker()
+    monkeypatch.setattr(telemetry_module, "time", FakeTime())
+    ticks = {"count": 0}
+    real_tick = telemetry.tick
+
+    def tick_and_stop() -> None:
+        ticks["count"] += 1
+        if ticks["count"] >= 3:
+            signal.raise_signal(signal.SIGTERM)
+        real_tick()
+
+    monkeypatch.setattr(telemetry, "tick", tick_and_stop)
+
+    exit_code = telemetry_module._run_until_stopped(telemetry, broker, None)
+
+    assert exit_code == 0
+    assert _push_states(recorder) == ["off"]
+
+
+def test_a_fatal_worker_publishes_failed_before_the_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fatal state reaches the broker before the process exits for it:
+    the sensor's trail says `failed`, not just the log."""
+    telemetry, recorder, _, _ = _telemetry()
+    broker = FakeBroker()
+    monkeypatch.setattr(telemetry_module, "time", FakeTime())
+    push = FakePush(
+        state="retry_wait",
+        fatal_error=EzvizPushFatalError("registration refused"),
+    )
+
+    exit_code = telemetry_module._run_until_stopped(telemetry, broker, push)
+
+    assert exit_code == 1
+    assert _push_states(recorder) == ["failed"]
+
+
 def test_a_start_up_negotiation_is_not_logged_as_a_drop(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -945,3 +1019,107 @@ def test_the_token_saver_never_raises_to_the_worker(tmp_path) -> None:
     saver = _TokenSaver(blocker / "token.json")
 
     saver({"session_id": "one"})  # must not raise
+
+
+def test_the_push_discovery_rides_every_poll_and_converges() -> None:
+    """The sensor's discovery is a fixed retained payload republished on every
+    poll, like the cameras' own: a broker restart, a wiped retained tree or a
+    connection gap at start-up then heals on the next pass instead of leaving
+    the sensor silently absent from Home Assistant."""
+    telemetry, recorder, _, clock = _telemetry(poll_interval=90.0)
+    telemetry.start()  # the first poll
+
+    configs = [m for m in recorder.messages if m.topic.endswith("/ezviz_bridge_push/config")]
+    assert len(configs) == 1
+
+    clock.advance(90)
+    telemetry.tick()  # the next poll
+
+    configs = [m for m in recorder.messages if m.topic.endswith("/ezviz_bridge_push/config")]
+    assert len(configs) == 2
+    assert configs[0].payload == configs[1].payload
+
+
+def test_a_push_transition_during_a_broker_gap_is_republished_on_reconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A publish during a broker gap is lost without an error, so the loop
+    forgets the last published state on the reconnect edge and the next tick
+    says the truth again: without that, a worker whose state moved during the
+    gap leaves Home Assistant on the stale retained word, which is the one
+    thing this sensor exists to prevent."""
+    telemetry, recorder, _, _ = _telemetry()
+    fake_time = FakeTime()
+    monkeypatch.setattr(telemetry_module, "time", fake_time)
+
+    class ReconnectingBroker(FakeBroker):
+        # Down for the first two ticks, up from the third -- the loop's own
+        # clock decides, so the test drives one timeline, not two.
+        def is_connected(self) -> bool:
+            return fake_time.now >= 1002
+
+    broker = ReconnectingBroker()
+    push = ScriptedPush(
+        script=[{"state": "connected"}, {"state": "retry_wait"}], signal_after_reads=4
+    )
+
+    exit_code = telemetry_module._run_until_stopped(telemetry, broker, push)
+
+    assert exit_code == 0
+    # `connected` (lost in the gap), `down` (lost too), then the reconnect
+    # edge forgets the state and the same `down` is published again.
+    # The recorder cannot reproduce the loss itself (a real paho client
+    # drops the publish with rc=MQTT_ERR_NO_CONN and no exception): what this
+    # pins is the re-emit the reset produces, which is the code's half of
+    # the contract.
+    assert _push_states(recorder) == ["connected", "down", "down"]
+
+
+def test_a_start_up_negotiation_publishes_down_then_connected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sequence the README promises: a migrated token comes up as `down`
+    while the worker negotiates, then `connected`. An automation written
+    against the documented sequence must survive the reality of it."""
+    telemetry, recorder, _, _ = _telemetry()
+    broker = FakeBroker()
+    monkeypatch.setattr(telemetry_module, "time", FakeTime())
+    push = ScriptedPush(
+        script=[{"state": "connecting"}, {"state": "connected"}], signal_after_reads=4
+    )
+
+    exit_code = telemetry_module._run_until_stopped(telemetry, broker, push)
+
+    assert exit_code == 0
+    assert _push_states(recorder) == ["down", "connected"]
+
+
+def test_a_session_rejected_by_the_push_publishes_failed_before_the_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every push-driven exit leaves the word `failed` behind, not just the
+    fatal-worker one: a restart loop then reads as `failed` across restarts
+    instead of an unchanged `down` nobody can tell from a healthy retry."""
+    telemetry, recorder, _, _ = _telemetry()
+    broker = FakeBroker()
+    monkeypatch.setattr(telemetry_module, "time", FakeTime())
+    push = FakePush(state="retry_wait", last_error_type="EzvizAuthTokenExpired")
+
+    exit_code = telemetry_module._run_until_stopped(telemetry, broker, push)
+
+    assert exit_code == SESSION_REJECTED_EXIT
+    assert _push_states(recorder) == ["failed"]
+
+
+def test_a_push_that_never_connects_publishes_failed_before_the_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    telemetry, recorder, _, _ = _telemetry()
+    broker = FakeBroker()
+    monkeypatch.setattr(telemetry_module, "time", FakeTime())
+    push = FakePush(state="retry_wait")
+
+    exit_code = telemetry_module._run_until_stopped(telemetry, broker, push)
+
+    assert exit_code == 1
+    assert _push_states(recorder) == ["down", "failed"]

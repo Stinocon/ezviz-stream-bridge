@@ -13,12 +13,17 @@ from typing import Any
 
 from pyezvizapi.constants import DeviceSwitchType
 
+from ezviz_stream_bridge import __version__
 from ezviz_stream_bridge.telemetry_model import (
+    BRIDGE_AVAILABILITY_TOPIC,
+    BRIDGE_PUSH_TOPIC,
     Published,
     alert_serial,
     availability_message,
     discovery_messages,
     motion_should_be_off,
+    push_discovery_message,
+    push_state_message,
     retired_discovery_messages,
     sound_mode_command,
     state_messages,
@@ -278,3 +283,44 @@ def test_retired_alarm_picture_discovery_is_cleared_with_empty_retained_messages
             True,
         ),
     ]
+
+
+def test_push_discovery_is_a_diagnostic_sensor_on_the_bridge_device() -> None:
+    """The push connection is account-wide, so its health belongs to no camera:
+    one sensor on the bridge's own device, availability on the bridge's LWT
+    alone -- when the telemetry dies the sensor reads unavailable, whatever
+    its retained state says. The entity id is NAMED, not left for HA to
+    compose from the device and entity names: docs and automations promise
+    `sensor.ezviz_bridge_push`, and the identifiers are the bridge's own --
+    HA matches a device by any identifier, and the cameras already carry
+    `ezviz_stream_bridge` among theirs."""
+    message = push_discovery_message()
+
+    assert message.retain is True
+    assert message.topic == "homeassistant/sensor/ezviz_bridge_push/config"
+    config = json.loads(message.payload)
+    assert config["unique_id"] == "ezviz_bridge_push"
+    assert config["state_topic"] == BRIDGE_PUSH_TOPIC
+    assert config["availability"] == [{"topic": BRIDGE_AVAILABILITY_TOPIC}]
+    assert config["entity_category"] == "diagnostic"
+    assert config["default_entity_id"] == "sensor.ezviz_bridge_push"
+    assert config["device"]["identifiers"] == ["ezviz_bridge"]
+    assert config["device"]["name"] == "EZVIZ Stream Bridge"
+    assert config["device"]["manufacturer"] == "Stinocon"
+    assert config["device"]["sw_version"] == __version__
+
+
+def test_push_discovery_honours_a_custom_prefix() -> None:
+    message = push_discovery_message("custom")
+
+    assert message.topic == "custom/sensor/ezviz_bridge_push/config"
+
+
+def test_push_state_is_retained_and_verbatim() -> None:
+    """Retained so a Home Assistant restart still reads it; verbatim so an
+    automation can trigger on the exact word."""
+    message = push_state_message("connected")
+
+    assert message.topic == BRIDGE_PUSH_TOPIC
+    assert message.payload == "connected"
+    assert message.retain is True

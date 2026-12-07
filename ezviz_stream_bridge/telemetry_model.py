@@ -21,7 +21,10 @@ from typing import Any
 
 from pyezvizapi.constants import DeviceSwitchType, SoundMode
 
+from . import __version__
+
 BRIDGE_AVAILABILITY_TOPIC = "ezviz/bridge/availability"
+BRIDGE_PUSH_TOPIC = "ezviz/bridge/push"
 DEFAULT_DISCOVERY_PREFIX = "homeassistant"
 
 # Payloads are the words HA's MQTT integration compares against; spelling them out
@@ -30,6 +33,18 @@ ON = "ON"
 OFF = "OFF"
 ONLINE = "online"
 OFFLINE = "offline"
+
+# The push channel's states, published one level up from the cameras because the
+# connection is account-wide: `connected` (worker negotiated), `down` (worker
+# exists but is not connected -- a start-up negotiation or a retry), `off` (no
+# push at all -- the token has not migrated to the channel-99 profile),
+# `failed` (the process is exiting because of the push: a fatal worker, a dead
+# session, or a channel that never connected past the grace window). The
+# spelling is stable: an automation can trigger on these exact words.
+PUSH_CONNECTED = "connected"
+PUSH_DOWN = "down"
+PUSH_OFF = "off"
+PUSH_FAILED = "failed"
 
 
 @dataclass(frozen=True)
@@ -144,6 +159,49 @@ def motion_should_be_off(last_alert_at: float, now: float, off_delay: float) -> 
 def availability_message(serial: str, *, online: bool) -> Published:
     """The per-camera availability, retained so a restart does not strand sensors."""
     return Published(f"ezviz/{serial}/availability", ONLINE if online else OFFLINE, retain=True)
+
+
+def push_discovery_message(discovery_prefix: str = DEFAULT_DISCOVERY_PREFIX) -> Published:
+    """The retained discovery for the push-channel sensor, on the bridge's own device.
+
+    The push connection is account-wide, so this does not belong to any camera's
+    device: it is one sensor on one bridge device, diagnostic category -- it is
+    how the push's health reaches Home Assistant, whose only other evidence is
+    this process's log. Availability is the bridge's own LWT topic: when this
+    process dies the sensor reads unavailable, whatever the retained state says.
+
+    `default_entity_id` names the contract: without it MQTT composes the id from
+    the device and entity names (`sensor.ezviz_stream_bridge_push_channel`), and
+    anything that promises `sensor.ezviz_bridge_push` -- a README, an automation
+    -- points at an entity that never exists. The identifiers are the bridge's
+    own, never a camera's: HA matches a device by ANY of its identifiers, and
+    the cameras already carry `ezviz_stream_bridge` among theirs.
+    """
+    config = {
+        "name": "Push channel",
+        "unique_id": "ezviz_bridge_push",
+        "state_topic": BRIDGE_PUSH_TOPIC,
+        "availability": [{"topic": BRIDGE_AVAILABILITY_TOPIC}],
+        "device": {
+            "identifiers": ["ezviz_bridge"],
+            "name": "EZVIZ Stream Bridge",
+            "manufacturer": "Stinocon",
+            "model": "ezviz-stream-bridge",
+            "sw_version": __version__,
+        },
+        "entity_category": "diagnostic",
+        "default_entity_id": "sensor.ezviz_bridge_push",
+    }
+    return Published(
+        f"{discovery_prefix}/sensor/ezviz_bridge_push/config",
+        json.dumps(config, sort_keys=True),
+        retain=True,
+    )
+
+
+def push_state_message(state: str) -> Published:
+    """One push-channel state, retained so a Home Assistant restart still reads it."""
+    return Published(BRIDGE_PUSH_TOPIC, state, retain=True)
 
 
 def retired_discovery_messages(

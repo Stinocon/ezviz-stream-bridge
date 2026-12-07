@@ -12,9 +12,11 @@ battery updates, not the streams. What it does:
   pyezvizapi 2.x serves push only through its channel-99 worker, which owns
   the connection and reconnects by itself; this loop never re-registers, it
   watches the worker's diagnostics and exits only for the failures a fresh
-  process fixes. A token that has not migrated to the channel-99 profile
-  means running without push, not dying over it: the poll carries the motion
-  and the next login migrates;
+  process fixes. The push's health is published as one bridge-level sensor
+  (`ezviz/bridge/push`: connected / down / off / failed), so the migration's
+  outcome is visible in Home Assistant and not only in this log. A token that
+  has not migrated to the channel-99 profile means running without push, not
+  dying over it: the poll carries the motion and the next login migrates;
 - one status poll per interval: battery, switches and the rest, and the motion
   itself -- the status carries `Motion_Trigger`, the same sixty-second-fresh
   signal the official integration's sensor ran on. An interval at or under
@@ -67,11 +69,17 @@ from .telemetry_model import (
     OFFLINE,
     ON,
     ONLINE,
+    PUSH_CONNECTED,
+    PUSH_DOWN,
+    PUSH_FAILED,
+    PUSH_OFF,
     Published,
     alert_serial,
     availability_message,
     discovery_messages,
     motion_should_be_off,
+    push_discovery_message,
+    push_state_message,
     retired_discovery_messages,
     sound_mode_command,
     state_messages,
@@ -286,6 +294,11 @@ class Telemetry:
                 raise
             _LOGGER.warning("The status poll failed (%s).", err)
             statuses = dict.fromkeys(self.serials)
+        # The push sensor's discovery rides every poll, like the cameras' own:
+        # a fixed retained payload, republished so a broker restart or a
+        # connection gap heals on the next pass instead of leaving the sensor
+        # silently absent from Home Assistant.
+        self._publish([push_discovery_message(self._discovery_prefix)])
         for serial in sorted(self.serials):
             self._publish_status(serial, statuses.get(serial))
         self._next_poll_at = self._now() + self._poll_interval
@@ -530,6 +543,11 @@ class _PushWatch:
         self._session_expired_seen = False
         self._failures_when_connected = 0
         self._ever_connected = False
+        # What the push channel currently is, in telemetry_model's vocabulary.
+        # Assigned on every return path of decide() before the loop reads it;
+        # the loop publishes it whenever it changes, so Home Assistant sees the
+        # push's health without reading this process's log.
+        self.push_state = PUSH_DOWN
 
     def decide(self, push: Any, now: float) -> int | None:
         """One pass: None to keep running, or the exit code a failure demands.
@@ -539,11 +557,15 @@ class _PushWatch:
         the only fix is the process restart the exit asks for -- except that a
         session the cloud stopped accepting is fatal in the worker too, and
         only a fresh login fixes that one, so it exits with the code that asks
-        the supervisor for the login.
+        the supervisor for the login. Every exit sets push_state to `failed`:
+        whatever the worker's internals were, the push leaves with the process,
+        and a restart loop then reads as `failed` across restarts instead of
+        an unchanged word nobody can distinguish from a healthy retry.
         """
         try:
             push.raise_if_failed()
         except EzvizPushFatalError as err:
+            self.push_state = PUSH_FAILED
             if session_rejected(err) or "reauthentication required" in str(err):
                 _LOGGER.warning("The EZVIZ session expired: exiting for a fresh login.")
                 return SESSION_REJECTED_EXIT
@@ -554,6 +576,7 @@ class _PushWatch:
 
         diagnostics = push.get_push_diagnostics()
         connected = _push_connected(diagnostics)
+        self.push_state = PUSH_CONNECTED if connected else PUSH_DOWN
         failures = diagnostics.get("transient_failures") or 0
         if connected:
             self._ever_connected = True
@@ -570,6 +593,7 @@ class _PushWatch:
             # the exit code hands the fix (a fresh login) to the supervisor.
             self._session_expired_seen = True
         if self._session_expired_seen and not connected:
+            self.push_state = PUSH_FAILED
             _LOGGER.warning("The EZVIZ session expired: exiting for a fresh login.")
             return SESSION_REJECTED_EXIT
 
@@ -586,6 +610,7 @@ class _PushWatch:
             # attempts for the whole grace window: it reconnects cuts by
             # itself, so a restart sooner than that would only interrupt the
             # poll that actually carries the motion.
+            self.push_state = PUSH_FAILED
             _LOGGER.error(
                 "The EZVIZ push connection has been down for %.0fs: restarting the telemetry.",
                 PUSH_DOWN_EXIT_AFTER,
@@ -615,6 +640,10 @@ def _run_until_stopped(
     stopping = False
     broker_warned = False
     watch = _PushWatch()
+    # The push state as last published: the first tick publishes whatever the
+    # channel is (including `off`, when there is no push to watch), and every
+    # later publish is a real transition.
+    push_state_published: str | None = None
 
     def _on_signal(signum: int, _frame: Any) -> None:
         nonlocal stopping
@@ -629,16 +658,38 @@ def _run_until_stopped(
 
         if push is not None:
             failure = watch.decide(push, now)
-            if failure is not None:
-                exit_code = failure
-                break
+            push_state = watch.push_state
+        else:
+            failure = None
+            push_state = PUSH_OFF
+
+        # What the push channel is right now, in one word Home Assistant can
+        # trigger on. Published when the word changes -- the dedup collapses
+        # consecutive identical states, so a worker parked on one state costs
+        # nothing while a flapping link still publishes per change. The
+        # transitions are the story: `off` when the token has not migrated,
+        # `down` while the worker negotiates or retries, `connected` the day
+        # the migration succeeds, `failed` right before the exit it causes.
+        if push_state != push_state_published:
+            telemetry._publish([push_state_message(push_state)])  # noqa: SLF001 - loop wiring
+            push_state_published = push_state
+
+        if failure is not None:
+            exit_code = failure
+            break
 
         if not broker.is_connected():
             if not broker_warned:
                 _LOGGER.warning("The MQTT broker connection is down; retrying.")
                 broker_warned = True
-        else:
+        elif broker_warned:
+            # The link just came back, and a publish during the gap was lost
+            # without an error -- paho queues nothing while disconnected.
+            # Forgetting the last published state makes the next tick
+            # republish it, so the sensor converges with the truth instead of
+            # holding whatever it last managed to send.
             broker_warned = False
+            push_state_published = None
 
         try:
             telemetry.tick()
