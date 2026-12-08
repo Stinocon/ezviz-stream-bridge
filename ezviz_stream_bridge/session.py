@@ -60,6 +60,8 @@ from .payload import (
 from .pipes import _AudioPipe, _Sinks, _VideoPipe
 from .remux import remux_argv
 from .rtp import (
+    _H264_PPS,
+    _H264_SPS,
     _START_CODE,
     H264,
     HEVC,
@@ -791,6 +793,23 @@ class CloudSession:
                 return _PayloadPlan(
                     transport, found_codec, found_codec, found_type, packets
                 )
+            if self._saw_encrypted and self._prefix_claims_parameter_sets(packets):
+                # The prefix arrived on the encrypted channel carrying units whose
+                # clear headers say they are parameter sets, and the stored key made
+                # none of them read, so the refusal is about the key, not about a
+                # join -- and the message says the one thing that helps. Without it
+                # this path fell through to the `mpeg` demuxer in silence, and a
+                # stale cloud key read on the wire as "no parameter sets".
+                self._rtp_key_refused = True
+                _LOGGER.warning(
+                    "[FFmpeg] %sthe stored media key does not look like this camera's: "
+                    "it decrypted none of the camera's video, and the key is wrong or "
+                    "stale. Set the camera's verification_code -- the code on the "
+                    "device label, or the EZVIZ app's Video Encryption screen -- and "
+                    "restart the add-on",
+                    self._label(),
+                )
+                return _PayloadPlan(transport, _MPEG_PS_DEMUXER, None, None, packets)
         cached = self._cached_parameter_sets()
         if cached is None:
             _LOGGER.warning(
@@ -972,6 +991,32 @@ class CloudSession:
             annex += depacketizer.feed(body)
         depacketizer.flush()
         return bytes(annex)
+
+    def _prefix_claims_parameter_sets(self, packets: tuple[bytes, ...]) -> bool:
+        """True when a prefix unit's clear NAL header claims to be a parameter set.
+
+        The one fact that separates a wrong key from a join: an encrypted prefix
+        carrying set-shaped units that do not read under the stored key means the
+        key, while a prefix of slices means the stream joined one already in
+        flight -- its sets live in the cache, and refusing it would be refusing
+        the very case the cache exists for. Both codec readings are walked because
+        an encrypted H.264 SPS cannot name its own codec, and a wrong-key refusal
+        over a join is a camera turned off for nothing.
+        """
+        for candidate in (HEVC, H264):
+            annex = self._depacketize_prefix(packets, candidate, payload_type=None)
+            rest = annex
+            while (unit := _annex_b_head(rest)) is not None:
+                start = rest.find(_START_CODE)
+                rest = rest[start + len(unit) + len(_START_CODE) :]
+                if not unit:
+                    continue
+                if candidate == HEVC:
+                    if self._hevc_set_kind(unit) is not None:
+                        return True
+                elif unit[0] & 0x1F in (_H264_SPS, _H264_PPS):
+                    return True
+        return False
 
     def _decrypt_rtp_prefix(  # noqa: PLR0912 - one branch per way a candidate can fail
         self, packets: tuple[bytes, ...]

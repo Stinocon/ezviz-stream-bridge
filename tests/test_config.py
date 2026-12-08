@@ -90,6 +90,17 @@ def test_serial_is_normalised_to_uppercase() -> None:
     assert config.cameras[0].serial == "BB1234567"
 
 
+def test_doorbell_compound_serial_is_accepted() -> None:
+    # Doorbell kits pair a chime and a camera under one hyphenated serial, and the
+    # account API returns it in exactly that shape -- refusing the hyphen refused
+    # the camera. The digits requirement is what still tells it from a code.
+    config = BridgeConfig.from_options(
+        _options(cameras=[{"serial": " bk2099082-bk2096757 "}])
+    )
+
+    assert config.cameras[0].serial == "BK2099082-BK2096757"
+
+
 @pytest.mark.parametrize("missing", ["username", "password"])
 def test_credentials_are_required(missing: str) -> None:
     with pytest.raises(ConfigError, match="required"):

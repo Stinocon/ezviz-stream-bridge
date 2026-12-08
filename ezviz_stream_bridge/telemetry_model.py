@@ -179,8 +179,8 @@ def push_discovery_message(discovery_prefix: str = DEFAULT_DISCOVERY_PREFIX) -> 
     the device and entity names (`sensor.ezviz_stream_bridge_push_channel`), and
     anything that promises `sensor.ezviz_bridge_push` -- a README, an automation
     -- points at an entity that never exists. The identifiers are the bridge's
-    own, never a camera's: HA matches a device by ANY of its identifiers, and
-    the cameras already carry `ezviz_stream_bridge` among theirs.
+    own and never a camera's serial: the cameras' devices carry only their
+    serial, and one shared identifier anywhere would merge them.
     """
     config = {
         "name": "Push channel",
@@ -354,11 +354,18 @@ def _payload(value: Any) -> str:
 
 
 def _device_block(status: Mapping[str, Any]) -> dict[str, Any]:
-    """The MQTT discovery device block: one device per camera serial, all entities in it."""
+    """The MQTT discovery device block: one device per camera serial, all entities in it.
+
+    The serial is the whole identifier list. Home Assistant merges devices on ANY
+    matching identifier, so one identifier shared by every camera folds the whole
+    account into a single device -- its name, model and entity list whichever
+    camera the registry happened to process first. Nothing bridge-wide belongs
+    here; the push-channel sensor has a device of its own.
+    """
     infos = status.get("deviceInfos")
     infos = infos if isinstance(infos, Mapping) else {}
     return {
-        "identifiers": ["ezviz_stream_bridge", str(status["serial"])],
+        "identifiers": [str(status["serial"])],
         "name": str(infos.get("name") or status.get("name") or status["serial"]),
         "manufacturer": "EZVIZ",
         "model": str(infos.get("deviceType") or ""),

@@ -123,10 +123,38 @@ def test_discovery_groups_all_entities_under_one_device() -> None:
     messages = discovery_messages(_status())
 
     for payload in (json.loads(m.payload) for m in messages if m.retain):
-        assert payload["device"]["identifiers"] == ["ezviz_stream_bridge", "BE9999999"]
+        assert payload["device"]["identifiers"] == ["BE9999999"]
         assert payload["device"]["name"] == "Door viewer"
         assert payload["device"]["manufacturer"] == "EZVIZ"
         assert payload["device"]["model"] == "CS-CP4"
+
+
+def test_discovery_gives_each_camera_a_device_of_its_own() -> None:
+    """No identifier may be shared between cameras: HA merges on ANY match.
+
+    A bridge-wide identifier carried by every camera folded the whole account
+    into one device -- its name, model and entity list whichever camera the
+    registry happened to process first. One identifier, the serial, and each
+    camera stays a device of its own.
+    """
+    other = _status(serial="BF8888888")
+    other["deviceInfos"] = {"name": "Garden", "deviceType": "CS-C8c"}
+
+    this_ids = {
+        identifier
+        for m in discovery_messages(_status())
+        if m.retain
+        for identifier in json.loads(m.payload)["device"]["identifiers"]
+    }
+    other_ids = {
+        identifier
+        for m in discovery_messages(other)
+        if m.retain
+        for identifier in json.loads(m.payload)["device"]["identifiers"]
+    }
+
+    assert this_ids == {"BE9999999"}
+    assert other_ids == {"BF8888888"}
 
 
 def test_discovery_battery_is_a_battery_sensor() -> None:

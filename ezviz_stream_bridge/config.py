@@ -320,14 +320,25 @@ class BridgeConfig:
             raise CameraConfigError(f"camera #{index + 1} has no serial.")
 
         # Serials are uppercase ASCII letters and digits -- isalnum() alone
-        # would accept the non-ASCII look-alikes Python counts as letters.
-        # Rejecting the rest here catches the common mistake of pasting the
-        # verification code (or a whole URL) into the field, which would
+        # would accept the non-ASCII look-alikes Python counts as letters. A
+        # doorbell kit pairs its chime and camera under one hyphenated serial,
+        # and the account API returns it in exactly that shape, so the hyphen
+        # is allowed; requiring a digit is what keeps the six-letter
+        # verification code -- all letters -- out of the field, which would
         # otherwise surface as an opaque cloud error per camera.
-        if not (serial.isascii() and serial.isalnum()):
+        if not serial.isascii() or not all(
+            character.isalnum() or character == "-" for character in serial
+        ):
             raise CameraConfigError(
                 f"{serial!r} does not look like a serial: expected letters and digits "
-                "only. The serial is on the device label, not the 6-letter verification code."
+                "(a doorbell kit's serial keeps its hyphen). The serial is on the "
+                "device label, not the 6-letter verification code."
+            )
+        if not any(character.isdigit() for character in serial):
+            raise CameraConfigError(
+                f"{serial!r} does not look like a serial: a serial carries digits, and "
+                "the 6-letter verification code does not. The serial is on the device "
+                "label, not the verification code."
             )
 
         # None is how the Home Assistant UI writes an optional field left empty,

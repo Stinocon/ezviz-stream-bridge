@@ -2530,6 +2530,45 @@ def test_an_encrypted_h264_rtp_stream_is_named_by_the_key(vtm, fake_ffmpeg) -> N
     assert _encrypted_h264_sps() not in sink.data, "ciphertext must not reach FFmpeg"
 
 
+def test_an_encrypted_h264_rtp_stream_names_a_key_that_does_not_decrypt(
+    vtm, fake_ffmpeg, caplog
+) -> None:
+    """The README promises the log names a key that does not look like the camera's.
+
+    The H.264 path had no such line: an encrypted SPS cannot name its codec (its
+    profile byte is body, and encrypted), so with a wrong or stale key the clear
+    detection found nothing, the key's own trial refused the stream -- and the
+    session fell through to the `mpeg` demuxer saying nothing at all. On the wire
+    that read as "no parameter set in the first packets", and the one fix that
+    helps -- setting the camera's verification_code -- was never mentioned.
+    """
+    caplog.set_level(logging.WARNING)
+    sps = _encrypted_h264_sps()
+    packets = [
+        FakePacket(channel=VtmChannel.ENCRYPTED_STREAM, body=rtp_packet(sps, payload_type=96))
+        for _ in range(4)
+    ]
+    vtm(packets, silent_after=False)
+    session = CloudSession(
+        object(),
+        "BB1234567",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+        media_key="WRONGKEY",  # noqa: S106 - the point of the test
+    )
+    sink = Sink()
+    thread, errors = run_in_thread(session, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert not thread.is_alive()
+    assert errors == []
+    assert any(
+        "does not look like this camera's" in record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    )
+
+
 def test_an_encrypted_hevc_rtp_join_is_decrypted_on_the_cached_sets(
     vtm, fake_ffmpeg
 ) -> None:
