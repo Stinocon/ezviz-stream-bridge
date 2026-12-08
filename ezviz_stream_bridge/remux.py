@@ -8,7 +8,14 @@ the process, its pipes and its descriptors stay with the session.
 
 from __future__ import annotations
 
-from .payload import _AAC_DEMUXER, _MPEG_PS_DEMUXER, _PayloadPlan
+from .payload import _AAC_DEMUXER, _MPEG_PS_DEMUXER, _MPEG_TS_DEMUXER, _PayloadPlan
+
+# The demuxers whose input carries no timeline of its own: an elementary stream
+# has no container timestamps, so the arrival clock has to stand in. MPEG-PS and
+# MPEG-TS both carry their own clocks -- a PS pack's SCR, a TS packet's PCR --
+# and overriding them with the read time would stamp the prefix's burst-written
+# head with a run of near-identical timestamps the muxer can refuse.
+_TIMELINE_CARRYING_DEMUXERS = (_MPEG_PS_DEMUXER, _MPEG_TS_DEMUXER)
 
 
 def remux_argv(
@@ -37,7 +44,7 @@ def remux_argv(
     `pipe:<fd>`: the only spelling that reads a pipe FFmpeg did not open itself.
     """
     argv = [ffmpeg_path, "-hide_banner", "-loglevel", log_level]
-    if plan.demuxer != _MPEG_PS_DEMUXER:
+    if plan.demuxer not in _TIMELINE_CARRYING_DEMUXERS:
         argv += ["-use_wallclock_as_timestamps", "1"]
     argv += ["-f", plan.demuxer, "-i", "pipe:0"]
     if audio_fd is not None:

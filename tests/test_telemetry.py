@@ -30,7 +30,10 @@ from ezviz_stream_bridge.telemetry import (
     _connect_push,
     _push_connected,
     _push_health,
+    _read_credentials,
+    _read_published_serials,
     _TokenSaver,
+    _write_published_serials,
     parse_command_topic,
 )
 from ezviz_stream_bridge.telemetry_model import (
@@ -156,13 +159,25 @@ def test_start_polls_and_publishes_discovery_states_and_availability() -> None:
     )
 
 
-def test_a_push_lights_motion_immediately() -> None:
+def test_a_push_lights_motion_on_the_next_loop_pass() -> None:
+    """Motion ON publishes from the loop's thread, one pass after the push.
+
+    The push thread only marks and asks for a pass; every `ezviz/<serial>/motion`
+    publish happens on the loop thread. Before 0.3.5 the push published ON
+    directly and a state publish that snapshotted motion a moment earlier could
+    land its stale OFF after the ON -- an inverted pair no re-check could close.
+    The loop runs a pass a second, so the cost of the ordering is that second.
+    """
     telemetry, recorder, _, _ = _telemetry()
     telemetry.start()
     recorder.messages.clear()
 
     telemetry.on_push(_push())
+    assert recorder.topics().get("ezviz/BE9999999/motion") is None, (
+        "the push thread does not publish motion; the loop does"
+    )
 
+    telemetry.tick()
     assert recorder.topics()["ezviz/BE9999999/motion"] == "ON"
 
 
@@ -1180,3 +1195,185 @@ def test_commands_apply_one_per_tick_so_a_burst_cannot_stall_the_loop() -> None:
 
     assert applied_after_one == 1
     assert applied_after_two == 2
+
+
+# -- adversarial round 0.3.5: availability honesty and retired cameras -----------------------
+
+
+class FailingAccountClient(FakeCameraClient):
+    """A cloud whose account-wide fetch fails the way a blip does."""
+
+    def __init__(self, statuses: dict[str, dict[str, Any] | None]) -> None:
+        super().__init__(statuses)
+        self.fail_next = False
+
+    def status_all(self, serials: set[str]) -> dict[str, dict[str, Any] | None]:
+        if self.fail_next:
+            self.fail_next = False
+            raise PyEzvizError("the cloud had a moment")
+        return super().status_all(serials)
+
+
+def test_one_failed_account_poll_leaves_the_cameras_as_they_were() -> None:
+    """A cloud blip is not every camera going offline at once.
+
+    One failed account fetch used to publish retained `offline` for every camera
+    simultaneously; thirty seconds later the next pass flipped them all back.
+    Any automation on `to: unavailable` flapped on every hiccup, for every camera
+    at the same time. The cloud being unreachable says nothing about the
+    cameras, so it publishes nothing: a camera that is genuinely unreadable is
+    the per-camera path's verdict, on a fetch that did answer.
+    """
+    clock = Clock()
+    client = FailingAccountClient({"BE9999999": _status()})
+    recorder = Recorder()
+    telemetry = Telemetry(
+        client=client,  # type: ignore[arg-type]
+        publish=recorder,
+        serials={"BE9999999"},
+        poll_interval=300.0,
+        motion_off_delay=60.0,
+        now=lambda: clock.now,
+    )
+    telemetry.start()
+    assert recorder.topics()["ezviz/BE9999999/availability"] == "online"
+    recorder.messages.clear()
+
+    client.fail_next = True
+    clock.advance(300)
+    telemetry.tick()
+
+    topics = recorder.topics()
+    assert topics.get("ezviz/BE9999999/availability") != "offline", (
+        "an account-wide failure must not mark every camera offline"
+    )
+    assert "ezviz/BE9999999/battery_level" not in topics, (
+        "a failed pass publishes no stale state either"
+    )
+
+
+def test_retire_removes_a_camera_the_options_no_longer_list() -> None:
+    """A camera deleted from the options must not haunt Home Assistant forever.
+
+    Its discovery configs are retained on the broker and its availability is
+    retained `online` from the previous run: without an explicit retirement the
+    device stays there, available, with frozen states, indefinitely. The
+    retirement is a superset of everything the bridge ever discovered for a
+    serial -- on a broker that never saw a topic, an empty retained payload is a
+    no-op.
+    """
+    telemetry, recorder, _, _ = _telemetry()
+    telemetry.retire({"GONE12345"})
+
+    topics = recorder.topics()
+    assert topics["ezviz/GONE12345/availability"] == "offline"
+    retired = sorted(
+        message.topic
+        for message in recorder.messages
+        if message.topic.startswith("homeassistant/") and message.payload == ""
+    )
+    assert retired
+    assert all(message.retain for message in recorder.messages)
+    assert any(topic.endswith("binary_sensor/ezviz_GONE12345_motion/config") for topic in retired)
+    assert any(topic.endswith("switch/ezviz_GONE12345_light/config") for topic in retired)
+    assert any(topic.endswith("select/ezviz_GONE12345_alarm_sound_mod/config") for topic in retired)
+    assert any(topic.endswith("sensor/ezviz_GONE12345_last_alarm_pic/config") for topic in retired)
+
+
+def test_published_serials_round_trip_through_their_file(tmp_path: Path) -> None:
+    """The file that remembers which serials were published is read defensively."""
+    missing = tmp_path / "absent.json"
+    assert _read_published_serials(missing) == set()
+
+    _write_published_serials(missing, {"BE9999999", "GONE12345"})
+    assert _read_published_serials(missing) == {"BE9999999", "GONE12345"}
+
+    damaged = tmp_path / "damaged.json"
+    damaged.write_text('{"not": "a list"}')
+    assert _read_published_serials(damaged) == set()
+
+
+@pytest.mark.parametrize("flag", ["--poll-interval", "--motion-off-delay"])
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
+def test_a_telemetry_duration_the_loop_cannot_use_is_refused(flag: str, value: str) -> None:
+    """A zero interval is a cloud request a second; a NaN one is a poll that never fires."""
+    argv = [
+        "--serial",
+        "BE9999999",
+        "--token-file",
+        "/dev/null",
+        "--mqtt-host",
+        "127.0.0.1",
+        flag,
+        value,
+    ]
+    with pytest.raises(SystemExit):
+        telemetry_module._parse_args(argv)
+
+
+def test_broker_credentials_that_are_not_an_object_exit_cleanly(tmp_path: Path) -> None:
+    """A damaged credentials file is a one-line exit, not a traceback at start-up."""
+    damaged = tmp_path / "credentials.json"
+    damaged.write_text('["bridge", "pw"]')
+
+    with pytest.raises(SystemExit):
+        _read_credentials(damaged)
+
+
+def test_a_sustained_cloud_outage_speaks_once_a_blip_does_not() -> None:
+    """One failed poll keeps last state; three in a row mark every camera offline.
+
+    The single-failure silence is the point of the no-flap fix -- but without
+    this counter a pushless configuration had no outage signal at all: the
+    push sensor's word for "no push" and "cloud down" is the same `off`, and a
+    multi-hour outage left every camera looking online with frozen states.
+    """
+    clock = Clock()
+    client = FailingAccountClient({"BE9999999": _status()})
+    recorder = Recorder()
+    telemetry = Telemetry(
+        client=client,  # type: ignore[arg-type]
+        publish=recorder,
+        serials={"BE9999999"},
+        poll_interval=300.0,
+        motion_off_delay=60.0,
+        now=lambda: clock.now,
+    )
+    telemetry.start()
+    recorder.messages.clear()
+
+    # One blip: nothing published for the camera.
+    client.fail_next = True
+    clock.advance(300)
+    telemetry.tick()
+    assert "offline" not in " ".join(
+        message.payload for message in recorder.messages
+    )
+
+    # A sustained outage: the third consecutive failure speaks, once.
+    for _ in range(2):
+        client.fail_next = True
+        clock.advance(300)
+        telemetry.tick()
+    assert recorder.topics()["ezviz/BE9999999/availability"] == "offline"
+
+    # The first successful pass clears it through the normal path.
+    recorder.messages.clear()
+    clock.advance(300)
+    telemetry.tick()
+    assert recorder.topics()["ezviz/BE9999999/availability"] == "online"
+
+
+def test_the_cli_refuses_a_discovery_prefix_the_broker_cannot_match() -> None:
+    argv = [
+        "--serial",
+        "BE9999999",
+        "--token-file",
+        "/dev/null",
+        "--mqtt-host",
+        "127.0.0.1",
+        "--discovery-prefix",
+        "home assistant",
+    ]
+    with pytest.raises(SystemExit):
+        telemetry_module._parse_args(argv)

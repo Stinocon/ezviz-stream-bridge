@@ -13,6 +13,7 @@ to stdout so the forwarding path can be checked without a camera.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import logging
 import os
@@ -32,7 +33,7 @@ from ezviz_stream_bridge import parameter_cache
 from ezviz_stream_bridge import pipes as pipes_module
 from ezviz_stream_bridge import session as session_module
 from ezviz_stream_bridge.mpeg_ps import make_prelude
-from ezviz_stream_bridge.rtp import H264, AacHbrDepacketizer, RtpDepacketizer, adts_frame
+from ezviz_stream_bridge.rtp import H264, HEVC, AacHbrDepacketizer, RtpDepacketizer, adts_frame
 from ezviz_stream_bridge.session import CloudSession, classify_payload
 
 # Generous: the teardown paths under test are meant to take milliseconds. These bounds
@@ -1505,11 +1506,14 @@ def test_an_abort_during_the_prefix_is_not_blamed_on_the_payload(vtm, fake_ffmpe
 
 
 def test_packet_dump_needs_the_diagnostic_flag(vtm, fake_ffmpeg, caplog) -> None:
-    """Off by default, like the rest of the capture: an RTP payload must not change that."""
+    """Off by default, like the rest of the capture: an RTP payload must not change that.
+
+    The payload is a real, readable VPS: since 0.3.5 an unreadable parameter set
+    with no key configured is a warning in its own right, and a garbage set would
+    make this test assert on that instead of on the packet dump.
+    """
     caplog.set_level(logging.INFO)
-    _run_one_video_packet(
-        vtm, fake_ffmpeg, rtp_packet(b"\x40\x01" + b"\xaa" * 30), stderr=False
-    )
+    _run_one_video_packet(vtm, fake_ffmpeg, rtp_packet(HEVC_VPS), stderr=False)
     assert not _diagnostic_lines(caplog)
 
 
@@ -2886,3 +2890,327 @@ def test_audio_frames_offered_after_close_are_counted_as_dropped() -> None:
         assert pipe.dropped == 5
     finally:
         os.close(read_end)
+
+
+# -- adversarial round 0.3.5: the encrypted-RTP verdict and the teardown edge --------------
+
+
+def test_an_encrypted_hevc_stream_without_a_key_is_named_and_not_cached(
+    vtm, fake_ffmpeg, caplog
+) -> None:
+    """The no-key branch of the RTP path owes the same honesty the MPEG-PS path gives.
+
+    A C6N with Video Encryption on streams its encrypted content over the plain
+    STREAM channel, so the packet-level refusal never fires; the sets do not read,
+    and before 0.3.5 the session served ciphertext as `hevc` saying nothing, and
+    cached the unreadable sets for every later join. The MPEG-PS path already
+    names Video Encryption in exactly this case; the README promises it for the
+    encrypted stream in general.
+    """
+    caplog.set_level(logging.WARNING)
+    packets = [
+        FakePacket(channel=VtmChannel.STREAM, body=rtp_packet(_encrypted_rtp_nal(unit)))
+        for unit in (HEVC_VPS, HEVC_SPS, HEVC_PPS)
+    ] + [
+        FakePacket(channel=VtmChannel.STREAM, body=rtp_packet(b"\x26\x01\x80" + b"\x55" * 100))
+        for _ in range(4)
+    ]
+    vtm(packets, silent_after=False)
+    session = CloudSession(
+        object(),
+        "NN1234567",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+        media_key=None,
+    )
+    sink = Sink()
+    thread, errors = run_in_thread(session, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert not thread.is_alive()
+    assert errors == []
+    assert any(
+        "Video Encryption" in record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ), "an encrypted stream without a key must name Video Encryption"
+    assert parameter_cache.cached("NN1234567") is None, (
+        "unreadable parameter sets must not be cached for later joins"
+    )
+
+
+def test_a_hevc_filler_does_not_name_a_wrong_key(vtm, fake_ffmpeg, caplog) -> None:
+    """A filler-data NAL (type 36, bytes 48 01...) is not an H.264 PPS claim.
+
+    The claim check decides between a wrong key and a mid-GOP join. Its H.264
+    reading accepted byte0 alone, and 0x48 & 0x1F is 8, a PPS -- so one filler
+    NAL in an encrypted HEVC join made the session log a wrong-key verdict and
+    refuse the join the cache exists for. The codec detection itself refuses a
+    bare PPS for exactly this collision; the claim check must not be weaker.
+    """
+    caplog.set_level(logging.WARNING)
+    filler = b"\x48\x01\x80" + b"\xaa" * 8
+    packets = [
+        FakePacket(
+            channel=VtmChannel.ENCRYPTED_STREAM,
+            body=rtp_packet(b"\x26\x01\x80" + b"\x55" * 100),
+        ),
+        FakePacket(channel=VtmChannel.ENCRYPTED_STREAM, body=rtp_packet(filler)),
+        FakePacket(
+            channel=VtmChannel.ENCRYPTED_STREAM,
+            body=rtp_packet(b"\x02\x01\x80" + b"\x66" * 60),
+        ),
+    ]
+    vtm(packets, silent_after=False)
+    session = CloudSession(
+        object(),
+        "FF1234567",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+        media_key="WRONGKEY",  # noqa: S106 - the point of the test
+    )
+    sink = Sink()
+    thread, errors = run_in_thread(session, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert not thread.is_alive()
+    assert errors == []
+    assert not any(
+        "does not look like this camera's" in record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ), "a filler NAL in a join must not read as a wrong key"
+    assert any(
+        "carries an H.264 or HEVC parameter set" in record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ), "the join falls through to the no-parameter-set verdict, not a refusal"
+
+
+def test_a_fallback_payload_type_never_names_the_audio(fake_ffmpeg) -> None:
+    """The payload-type fallback's evidence cannot include the audio's bodies.
+
+    When every parameter set is fragmented across bodies, `_decrypt_rtp_prefix`
+    falls back to the types of the bodies the depacketizer read -- and an AU
+    header section reads as a whole unit under any codec, so an audio body put
+    its payload type forward as the video's. A depacketizer built on it skips
+    every video packet: the join would serve the cached prelude and nothing else.
+    """
+    sps = _encrypted_h264_sps()
+    half = 1 + (len(sps) - 1) // 2
+    # FU-A fragments carry the NAL body only; the header byte is reconstructed
+    # from the FU indicator, which is what makes the reassembled set read whole.
+    fragmented_sps = (
+        rtp_packet(b"\x7c\x87" + sps[1:half], payload_type=96),
+        rtp_packet(b"\x7c\x47" + sps[half:], payload_type=96),
+    )
+    unit = bytes(32)
+    audio_headers = ((len(unit) << 3) | 0).to_bytes(2, "big")
+    audio_body = rtp_packet(
+        (2 * 8).to_bytes(2, "big") + audio_headers + unit, payload_type=104
+    )
+    session = CloudSession(
+        object(),
+        "AU1234567",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+        media_key=MEDIA_KEY,
+    )
+
+    found = session._decrypt_rtp_prefix((*fragmented_sps, audio_body))  # noqa: SLF001
+
+    assert found is not None
+    assert found[0] == H264
+    assert found[1] != 104, "the audio payload type must never be the video's"
+
+
+def test_a_partial_parameter_set_is_not_cached(vtm, fake_ffmpeg) -> None:
+    """The prefix can cut a parameter set mid-fragment; a partial prelude must not be cached.
+
+    The MPEG-PS path refuses partial sets (`PsParameterSets.complete`); the RTP
+    path cached whatever the prefix held. A join handed a prelude with an SPS and
+    no PPS reads `PPS id out of range` until the next keyframe -- the noise the
+    completeness check exists to prevent.
+    """
+    pps_body = b"\x68\xee\x38\x80" + b"\x11" * 8
+    packets = [
+        FakePacket(channel=VtmChannel.STREAM, body=rtp_packet(SPS_PAYLOAD)),
+        FakePacket(
+            channel=VtmChannel.STREAM, body=rtp_packet(b"\x7c\x88" + pps_body[:4])
+        ),
+    ] + [
+        FakePacket(
+            channel=VtmChannel.STREAM, body=rtp_packet(b"\x65\x88\x00" + b"\x33" * 40)
+        )
+        for _ in range(6)
+    ]
+    vtm(packets, silent_after=False)
+    session = CloudSession(
+        object(),
+        "PP1234567",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+    )
+    sink = Sink()
+    thread, errors = run_in_thread(session, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert not thread.is_alive()
+    assert errors == []
+    assert parameter_cache.cached("PP1234567") is None, (
+        "a prelude without its PPS must not be served to later joins"
+    )
+
+
+def test_an_mpeg_ts_payload_gets_the_transport_stream_demuxer(fake_ffmpeg) -> None:
+    """The classifier knows MPEG-TS by its 188-byte grid; the plan must not throw that away.
+
+    A `MPEG_TS` verdict served with the MPEG-PS demuxer produces nothing, with an
+    empty log -- the classifier's stronger evidence is paid for and then dropped.
+    """
+    ts_packet = bytes([0x47]) + b"\x00" * 187
+    session = CloudSession(
+        object(),
+        "TT1234567",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+    )
+
+    plan = session._decide(tuple(ts_packet for _ in range(4)))  # noqa: SLF001
+
+    assert plan.transport == "MPEG_TS"
+    assert plan.demuxer == "mpegts"
+
+
+def test_a_close_cannot_race_the_video_pipe_drain(monkeypatch) -> None:
+    """The video pipe's close must not land between the drain's check and its syscall.
+
+    `_AudioPipe` holds a lock and sets its closed flag before the descriptor is
+    released, so a close can never race a write into a recycled fd. `_VideoPipe`
+    was the one writer without that discipline -- and its descriptor is closed
+    by the teardown of a session whose pump may still be draining.
+    """
+    read_fd, write_fd = os.pipe()
+    try:
+        wrapper = os.fdopen(write_fd, "wb", buffering=0)
+        pipe = pipes_module._VideoPipe(wrapper)
+        entered = threading.Event()
+        inside = threading.Event()
+        original_write = os.write
+        violations: list[str] = []
+
+        def slowed(fd: int, data: bytes) -> int:
+            if fd == write_fd:
+                entered.set()
+                if not inside.wait(5):
+                    violations.append("the drain never ran")
+                if pipe_closed.is_set():
+                    violations.append("a write reached the descriptor after close")
+                return original_write(fd, data)
+            return original_write(fd, data)
+
+        pipe_closed = threading.Event()
+        monkeypatch.setattr(os, "write", slowed)
+        writer = threading.Thread(target=pipe.write, args=(b"x" * 4096,))
+        writer.start()
+        assert entered.wait(5), "the drain never reached its syscall"
+
+        def closer() -> None:
+            pipe.close()
+            pipe_closed.set()
+
+        closing = threading.Thread(target=closer)
+        closing.start()
+        time.sleep(0.3)
+        if pipe_closed.is_set():
+            violations.append("close finished while the drain held the descriptor")
+        inside.set()
+        writer.join(timeout=5)
+        closing.join(timeout=5)
+        monkeypatch.setattr(os, "write", original_write)
+
+        assert violations == []
+        assert pipe_closed.is_set()
+    finally:
+        os.close(read_fd)
+
+
+def test_reap_closes_the_video_pipe_rather_than_the_bare_descriptor() -> None:
+    """A wedged pump must find the pipe closed, not just the fd underneath it.
+
+    The pump survives the teardown's join timeout only in the wedged case, but
+    that is exactly when `_reap_ffmpeg` used to close FFmpeg's stdin directly:
+    the wrapper's fd was released while `_VideoPipe._closed` stayed False, and
+    the pump's next drain wrote to whatever number the OS had handed the fd to.
+    The reap must go through the pipe, so the flag is set before the fd is gone.
+    """
+    stdin_read, stdin_write = os.pipe()
+    stdout_read, stdout_write = os.pipe()
+    try:
+        stdin = os.fdopen(stdin_write, "wb", buffering=0)
+        stdout = os.fdopen(stdout_write, "rb")
+        session = CloudSession(
+            object(),
+            "VV1234567",
+            ffmpeg_path="/bin/cat",
+            first_video_timeout=0,
+        )
+        video_pipe = pipes_module._VideoPipe(stdin)
+        session._video_pipe = video_pipe  # noqa: SLF001
+
+        class _Finished:
+            def __init__(self) -> None:
+                self.returncode = 0
+                self.stdin = stdin
+                self.stdout = stdout
+
+            def poll(self) -> int:
+                return 0
+
+            def wait(self, timeout: float = 0) -> int:  # noqa: ARG004 - Popen shape
+                return 0
+
+        session._reap_ffmpeg(_Finished())  # type: ignore[arg-type]  # noqa: SLF001
+
+        assert video_pipe._closed is True  # noqa: SLF001
+    finally:
+        for fd in (stdin_read, stdout_read, stdout_write):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def test_a_fallback_payload_type_never_names_the_audio_on_hevc(fake_ffmpeg) -> None:
+    """The audio exclusion has to work on the candidate that actually reads audio bodies.
+
+    An AU header section reads as a whole unit under the HEVC codec reading (byte0
+    0x00, type 0) but is DROPPED under the H.264 reading -- so the round-0 test,
+    which fragmented an H.264 SPS, never exercised the exclusion in the failing
+    direction. The HEVC candidate is the one whose fallback can be polluted by the
+    audio's payload type, and the exclusion has to be evaluated against the RTP
+    payload, not the whole VTM packet.
+    """
+    session = CloudSession(
+        object(),
+        "AU2234567",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+        media_key=MEDIA_KEY,
+    )
+    vps = _encrypted_rtp_nal(HEVC_VPS)
+    half = 2 + (len(vps) - 2) // 2
+    payload_header = bytes(((vps[0] & 0x81) | (49 << 1), vps[1]))
+    fragmented = (
+        rtp_packet(payload_header + b"\xa0" + vps[2:half], payload_type=96),
+        rtp_packet(payload_header + b"\x60" + vps[half:], payload_type=96),
+    )
+    unit = bytes(32)
+    audio_headers = ((len(unit) << 3) | 0).to_bytes(2, "big")
+    audio_body = rtp_packet(
+        (2 * 8).to_bytes(2, "big") + audio_headers + unit, payload_type=104
+    )
+
+    found = session._decrypt_rtp_prefix((*fragmented, audio_body))  # noqa: SLF001
+
+    assert found is not None
+    assert found[0] == HEVC
+    assert found[1] != 104, "the audio payload type must never become the video's"

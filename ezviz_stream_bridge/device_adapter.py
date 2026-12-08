@@ -14,6 +14,7 @@ from typing import Any, Protocol
 from pyezvizapi.constants import DeviceSwitchType
 from pyezvizapi.devices.camera import EzvizCamera
 from pyezvizapi.devices.factory import camera_status
+from pyezvizapi.exceptions import PyEzvizError
 
 from .token import session_rejected
 
@@ -67,6 +68,10 @@ class CloudCameras:
                 raise
             _LOGGER.warning("Camera %s: its status could not be read (%s).", serial, err)
             return None
+        # Deliberately unlike `status_all`, which raises on the same shape: this is
+        # the per-camera repoll after a command, it touches this camera alone, and
+        # marking one camera offline -- rather than failing the whole pass -- is
+        # the answer the command's caller is built to show.
         device = infos.get(serial) if isinstance(infos, dict) else None
         if not isinstance(device, dict) or not device:
             self._warn_missing(serial)
@@ -85,6 +90,12 @@ class CloudCameras:
         fail the pass for the others: it goes offline on its own.
         """
         infos = self._client.get_device_infos()
+        if not isinstance(infos, dict):
+            # A page that is not a mapping -- truncated or hostile -- is a failed
+            # fetch, not "every camera went missing": raising hands it to the
+            # poll's failure path, which keeps every camera's last state, instead
+            # of degrading into a blanket offline that path exists to avoid.
+            raise PyEzvizError("the cloud's answer was not a device page")
         statuses: dict[str, dict[str, Any] | None] = {}
         for serial in serials:
             device = infos.get(serial)

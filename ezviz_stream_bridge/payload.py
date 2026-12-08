@@ -26,6 +26,11 @@ from .rtp import (
 # session has already depacketized, and the name is the codec.
 _MPEG_PS_DEMUXER = "mpeg"
 
+# The demuxer FFmpeg reads a transport stream with: what a `MPEG_TS` classification is
+# served on, instead of throwing the classifier's stronger evidence away on the PS
+# demuxer, which cannot read a transport stream at all.
+_MPEG_TS_DEMUXER = "mpegts"
+
 # The demuxer FFmpeg reads ADTS with, which is the framing the audio path rebuilds out of an
 # RFC 3640 payload: the camera's audio arrives bare, and this is the only spelling of it that
 # FFmpeg has a demuxer for.

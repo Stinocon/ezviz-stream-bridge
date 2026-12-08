@@ -232,6 +232,34 @@ def retired_discovery_messages(
     ]
 
 
+def retired_camera_messages(
+    serial: str, discovery_prefix: str = DEFAULT_DISCOVERY_PREFIX
+) -> list[Published]:
+    """Everything that removes a camera Home Assistant no longer owns: the full retirement.
+
+    A camera deleted from the options leaves its retained discovery configs and its
+    retained `online` availability on the broker: without this, the device stays
+    in Home Assistant, available, with frozen states, indefinitely. The topics are
+    a superset of everything discovery ever published for the serial -- the fixed
+    entities, the switches, the sound mode, both generations of the alarm picture
+    -- because the entity set a camera discovered depended on what it reported,
+    which this cannot know. An empty retained payload on a topic nobody owns is a
+    no-op; a missed one is a ghost entity.
+    """
+    domains_and_keys = [(entity.domain, entity.key) for entity in _ENTITIES]
+    domains_and_keys += [("switch", key) for key in _SWITCH_BY_KEY]
+    domains_and_keys.append(("select", "alarm_sound_mod"))
+    domains_and_keys += [("sensor", "last_alarm_pic"), ("image", "last_alarm_pic")]
+    messages = [
+        Published(
+            f"{discovery_prefix}/{domain}/ezviz_{serial}_{key}/config", "", retain=True
+        )
+        for domain, key in domains_and_keys
+    ]
+    messages.append(availability_message(serial, online=False))
+    return messages
+
+
 def switch_command(key: str, payload: str) -> tuple[DeviceSwitchType, bool] | None:
     """Turn an MQTT command into the switch it sets and the state it asks for."""
     switch = _SWITCH_BY_KEY.get(key)

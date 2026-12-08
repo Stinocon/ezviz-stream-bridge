@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import pytest
+from pyezvizapi.exceptions import PyEzvizError
+
+from ezviz_stream_bridge.device_adapter import CloudCameras
 from ezviz_stream_bridge.devices import parse_camera_listings
 
 
@@ -58,3 +62,21 @@ def test_missing_name_and_model_still_describe_cleanly() -> None:
 def test_non_mapping_input_is_empty() -> None:
     assert parse_camera_listings(None) == []
     assert parse_camera_listings([]) == []
+
+
+def test_status_all_degrades_per_camera_when_the_cloud_answers_garbage() -> None:
+    """A malformed account page is a failed fetch, and it has to reach the poll's
+    failure path -- which keeps every camera's last state -- rather than either
+    crash with an AttributeError (no guard at all) or degrade into the blanket
+    offline marking the poll's own design just removed.
+    """
+
+    class GarbagePage:
+        @staticmethod
+        def get_device_infos() -> object:
+            return ["not", "a", "mapping"]
+
+    adapter = CloudCameras(GarbagePage())  # type: ignore[arg-type]
+
+    with pytest.raises(PyEzvizError, match="not a device page"):
+        adapter.status_all({"BB1234567"})

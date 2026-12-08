@@ -45,6 +45,7 @@ from .mpeg_ps import ProgramStreamInspector
 from .mpeg_ps import make_prelude as make_ps_prelude
 from .payload import (
     _MPEG_PS_DEMUXER,
+    _MPEG_TS_DEMUXER,
     _audio_channels,
     _audio_config,
     _audio_payload,
@@ -69,6 +70,7 @@ from .rtp import (
     RtpDepacketizer,
     _annex_b_head,
     _detect_parameter_set,
+    carries_aac_hbr,
     describe_config,
     parameter_sets,
 )
@@ -198,6 +200,28 @@ _PACKET_DUMP_PAYLOAD = 64
 # sender that stamps a fresh type on every packet from turning a diagnostic into a flood. The
 # types past it are counted, and said to be counted, rather than printed.
 _PAYLOAD_TYPE_REPORT_MAX = 6
+
+
+def _prelude_is_complete(prelude: bytes, codec: str) -> bool:
+    """Whether a cached prelude holds every parameter set a decoder needs to open.
+
+    H.264 opens on SPS+PPS, HEVC on VPS+SPS+PPS: a prelude missing any of them
+    makes FFmpeg refuse the join until the camera's next keyframe, which is the
+    noise the PS path's `complete` check exists to prevent. Judged from the units'
+    own headers, the same way `parameter_sets` collected them.
+    """
+    kinds: set[int] = set()
+    rest = prelude
+    while (unit := _annex_b_head(rest)) is not None:
+        if unit:
+            if codec == H264:
+                kinds.add(unit[0] & 0x1F)
+            else:
+                kinds.add((unit[0] >> 1) & 0x3F)
+        rest = rest[rest.find(_START_CODE) + len(unit) + len(_START_CODE) :]
+    if codec == H264:
+        return _H264_SPS in kinds and _H264_PPS in kinds
+    return all(kind in kinds for kind in (32, 33, 34))
 
 
 @dataclass
@@ -725,7 +749,7 @@ class CloudSession:
             audio_channels=channels,
         )
 
-    def _decide(self, packets: tuple[bytes, ...]) -> _PayloadPlan:  # noqa: PLR0911 - one way out per payload shape
+    def _decide(self, packets: tuple[bytes, ...]) -> _PayloadPlan:  # noqa: PLR0911, PLR0912 - one way out and one branch per payload shape
         """Name the transport, and with it the demuxer FFmpeg will be started with.
 
         MPEG-PS keeps the demuxer it has always had. RTP is depacketized here, so FFmpeg is
@@ -749,6 +773,17 @@ class CloudSession:
         transport = classify_payload(data)[0] if data else "UNKNOWN"
         if transport == "MPEG_PS":
             return self._decide_mpeg_ps(packets)
+        if transport == "MPEG_TS":
+            # The classifier paid for the stronger evidence -- a 0x47 grid, three sync
+            # bytes deep -- and serving it on the MPEG-PS demuxer throws it away: `mpeg`
+            # cannot read a transport stream, and the session would produce nothing
+            # with an empty log. `mpegts` reads a pipe directly.
+            _LOGGER.info(
+                "[FFmpeg] %sthe payload is an MPEG transport stream; reading it with the "
+                "mpegts demuxer",
+                self._label(),
+            )
+            return _PayloadPlan(transport, _MPEG_TS_DEMUXER, None, None, packets)
         if transport != "RTP":
             return _PayloadPlan(transport, _MPEG_PS_DEMUXER, None, None, packets)
 
@@ -760,7 +795,25 @@ class CloudSession:
                 payload_type = _payload_type_of(body)
                 break
         if codec is not None:
-            if self._media_key is not None and self._rtp_sets_do_not_read(packets, codec):
+            if self._rtp_sets_do_not_read(packets, codec):
+                if self._media_key is None:
+                    # The sets do not read and there is no key to try: this is what a
+                    # camera with Video Encryption on sends, and the MPEG-PS path
+                    # already names it there. The sets are NOT cached -- a later join
+                    # would be handed ciphertext as a prelude -- and the stream is
+                    # still served: the warning is the fix's address, the same way
+                    # the PS path serves with its warning.
+                    _LOGGER.warning(
+                        "[FFmpeg] %sthe camera's %s parameter sets do not read, and no "
+                        "media key is configured: that is what a camera with Video "
+                        "Encryption on sends. Turn on the add-on's "
+                        "decrypt_encrypted_video with the camera's verification_code, "
+                        "or turn Video Encryption off for this camera in the EZVIZ app "
+                        "and open the stream again",
+                        self._label(),
+                        codec,
+                    )
+                    return _PayloadPlan(transport, codec, codec, payload_type, packets)
                 # The NAL headers stayed clear and named the codec, but the sets themselves
                 # are body-encrypted: hand the prefix to the key before caching anything.
                 found = self._decrypt_rtp_prefix(packets)
@@ -933,6 +986,13 @@ class CloudSession:
         prelude = parameter_sets(packets, codec, payload_type)
         if not prelude:
             return
+        if not _prelude_is_complete(prelude, codec):
+            # The prefix can cut a set mid-fragment: the prelude then holds an SPS
+            # with no PPS (or a VPS/SPS with no PPS), and FFmpeg refuses it at the
+            # join -- `PPS id out of range` -- until the next keyframe. The PS path
+            # refuses partial sets for exactly this reason; an empty cache is the
+            # honest state until some session catches the sets whole.
+            return
         parameter_cache.remember(self._serial, codec, payload_type, prelude)
 
     def _cached_parameter_sets(self) -> tuple[str, int, bytes] | None:
@@ -1018,7 +1078,12 @@ class CloudSession:
                 if candidate == HEVC:
                     if self._hevc_set_kind(unit) is not None:
                         return True
-                elif unit[0] & 0x1F in (_H264_SPS, _H264_PPS):
+                elif unit[0] & 0x1F == _H264_SPS:
+                    # SPS-shaped only, never a bare PPS: 0x48 -- an HEVC filler-data
+                    # unit (type 36, layer 0) -- reads as a PPS on byte0 alone, and
+                    # claiming on it refused mid-GOP joins with a wrong-key verdict.
+                    # `_detect_parameter_set` refuses a bare PPS for exactly this
+                    # collision; the claim check must not be weaker than it.
                     return True
         return False
 
@@ -1068,9 +1133,19 @@ class CloudSession:
                 annex = alone.feed(body)
                 alone.flush()
                 kind = _payload_type_of(body)
-                if annex and kind is not None:
-                    # A body the depacketizer read under this codec: the fallback's
-                    # evidence, for the set no single body held whole.
+                # `carries_aac_hbr` reads an AU header section from the RTP payload;
+                # handing it the whole VTM packet would read the version and payload
+                # type bytes as a section length and refuse everything, and the
+                # exclusion below would never fire.
+                if annex and kind is not None and not carries_aac_hbr(rtp_payload(body)):
+                    # A non-audio body the depacketizer read under this codec: the
+                    # fallback's evidence, for the set no single body held whole.
+                    # Audio bodies are excluded on purpose -- an AU header section
+                    # reads as a whole unit under any codec, and its payload type
+                    # filtered into the video's depacketizer would skip every
+                    # video packet. A fragment's bodies emit nothing until the
+                    # fragment is complete, so a fragmented set contributes its
+                    # type only through a body that held it whole.
                     contributed.append(kind)
                     alone_decryptor = NalBodyDecryptor(
                         self._media_key, nalu_header_size=header_size
@@ -1097,7 +1172,12 @@ class CloudSession:
                 self._media_key, nalu_header_size=header_size
             )
             prelude = b"".join(_START_CODE + unit for unit in units)
-            parameter_cache.remember(self._serial, candidate, payload_type, prelude)
+            # The same completeness rule the clear path enforces: a prefix that cut
+            # a set mid-fragment leaves a prelude a join cannot open, and the noise
+            # the rule exists to prevent is the same whichever path cached it. The
+            # decryption itself is engaged either way -- this session is served.
+            if _prelude_is_complete(prelude, candidate):
+                parameter_cache.remember(self._serial, candidate, payload_type, prelude)
             _LOGGER.info(
                 "[FFmpeg] %sthis RTP stream is encrypted; its parameter sets read once "
                 "decrypted with the camera's media key, so the video is served decrypted",
@@ -1869,7 +1949,17 @@ class CloudSession:
         except subprocess.TimeoutExpired:
             ffmpeg.kill()
             ffmpeg.wait()
-        for pipe in (ffmpeg.stdin, ffmpeg.stdout):
-            if pipe is not None:
-                with suppress(OSError):
-                    pipe.close()
+        # The video's stdin goes through the pipe when one owns it: a wedged pump may
+        # still be draining, and closing the bare wrapper would free the descriptor
+        # while the pipe's own closed flag still says open -- the one place the
+        # teardown could hand a recycled fd to a write. The pipe sets its flag before
+        # releasing the fd; the pump's own finish finds it closed and does nothing.
+        video_pipe = self._video_pipe
+        if video_pipe is not None:
+            video_pipe.close()
+        elif ffmpeg.stdin is not None:
+            with suppress(OSError):
+                ffmpeg.stdin.close()
+        if ffmpeg.stdout is not None:
+            with suppress(OSError):
+                ffmpeg.stdout.close()

@@ -100,6 +100,9 @@ class _Proxy:
 MEDIA_KEYS_NAME = "ezviz_media_keys.json"
 MEDIA_KEY_GUARD_NAME = "ezviz_cloud_key_attempts.json"
 MQTT_CREDENTIALS_NAME = "mqtt_credentials.json"
+# The serials the telemetry last discovered, so a camera removed from the options
+# has its Home Assistant entities retired on the next start.
+PUBLISHED_SERIALS_NAME = "ezviz_published_serials.json"
 
 
 class Supervisor:
@@ -134,6 +137,7 @@ class Supervisor:
             beside / MEDIA_KEYS_NAME, beside / MEDIA_KEY_GUARD_NAME
         )
         self._mqtt_credentials = beside / MQTT_CREDENTIALS_NAME
+        self._published_serials = beside / PUBLISHED_SERIALS_NAME
 
     def run(self) -> int:
         """Supervise until a signal asks for shutdown. Returns a process exit code."""
@@ -455,6 +459,7 @@ class Supervisor:
         ]
         for camera in self._config.cameras:
             command += ["--serial", camera.serial]
+        command += ["--published-serials-file", str(self._published_serials)]
         # Empty credentials are the common case on a broker with no ACLs; the flag
         # appears only when there is something to authenticate with.
         if self._config.mqtt_username or self._config.mqtt_password:

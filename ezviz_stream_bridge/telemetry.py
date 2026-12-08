@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import secrets
 import signal
@@ -66,6 +67,8 @@ from .config import (
     DEFAULT_REGION,
     MOTION_OFF_DELAY_DEFAULT,
     TELEMETRY_POLL_INTERVAL_DEFAULT,
+    ConfigError,
+    valid_discovery_prefix,
 )
 from .device_adapter import CloudCameras
 from .log import configure_logging
@@ -87,6 +90,7 @@ from .telemetry_model import (
     motion_should_be_off,
     push_discovery_message,
     push_state_message,
+    retired_camera_messages,
     retired_discovery_messages,
     sound_mode_command,
     state_messages,
@@ -105,6 +109,12 @@ _LOGGER = logging.getLogger(__name__)
 # The loop wakes this often. Motion expiry is timed against it, so a large value
 # would let the motion entity linger past its delay; a small one costs nothing.
 TICK_SECONDS = 1.0
+
+# How many account-poll passes may fail in a row before the cameras are marked
+# offline: one blip publishes nothing (it says nothing about the cameras), an
+# outage this long says the states are stale, and the first successful pass
+# clears the marking through its normal path.
+SUSTAINED_POLL_FAILURES = 3
 
 # A push asks for one immediate status pass, to refresh the alarm fields; a burst
 # of pushes seconds apart must not turn that into one pass per second. Within
@@ -178,6 +188,15 @@ class Telemetry:
         # not a queue of them all asking for the same thing.
         self._commands: dict[tuple[str, str], tuple[str, Callable[[CloudCameras], Any]]] = {}
         self._commands_lock = threading.Lock()
+        # Motion ONs the push thread queued, published by the loop's next pass.
+        # Every `ezviz/<serial>/motion` publish happens on the loop's thread: the
+        # push thread publishing directly raced a state publish that had snapshotted
+        # motion a moment earlier, and a stale OFF could land after a fresh ON.
+        self._pending_motion: set[str] = set()
+        self._motion_lock = threading.Lock()
+        # Consecutive account-poll failures: a blip publishes nothing, a sustained
+        # outage is marked once and the first successful pass clears it.
+        self._consecutive_poll_failures = 0
 
     def start(self) -> None:
         """Retire discovery this bridge no longer owns, then poll every camera once,
@@ -188,29 +207,48 @@ class Telemetry:
             )
         self._poll_all()
 
+    def retire(self, serials: set[str]) -> None:
+        """Publish the full retirement of cameras the options no longer list.
+
+        Called before `start()`'s first poll, with the serials the previous run
+        published and this one does not configure: their discovery configs and
+        their retained `online` availability would otherwise outlive the
+        configuration on the broker, a device in Home Assistant forever
+        available with frozen states.
+        """
+        for serial in sorted(serials):
+            _LOGGER.info(
+                "Camera %s is no longer in the configuration: retiring its Home "
+                "Assistant entities and marking it offline.",
+                serial,
+            )
+            self._publish(
+                retired_camera_messages(serial, discovery_prefix=self._discovery_prefix)
+            )
+
     def on_push(self, decoded: Mapping[str, Any]) -> None:
         """A push arrived from the EZVIZ cloud.
 
-        Runs on the push client's network thread, so it stays cheap: mark, publish
-        the motion ON, ask for one status pass, and let the loop do the rest.
+        Runs on the push client's network thread, so it stays cheap: mark, queue
+        the motion ON for the loop to publish, ask for one status pass, and let
+        the loop do the rest. The ON is not published here -- every motion
+        publish belongs to the loop's thread, or a state publish that snapshotted
+        motion a moment earlier could land its stale OFF after it.
         """
         serial = alert_serial(decoded, self.serials)
         if serial is None:
             return
         now = self._now()
         self._last_alert_at[serial] = now
+        with self._motion_lock:
+            self._pending_motion.add(serial)
         if now - self._last_push_poll_at >= PUSH_POLL_DEBOUNCE:
             # One immediate pass refreshes the alarm fields; further pushes in
             # the same burst only keep the motion window open.
             self._last_push_poll_at = now
             self._poll_soon = True
         # A push is a camera that can talk, so it is online even before the poll.
-        self._publish(
-            [
-                Published(f"ezviz/{serial}/motion", ON),
-                availability_message(serial, online=True),
-            ]
-        )
+        self._publish([availability_message(serial, online=True)])
 
     def on_message(self, topic: str, payload: str) -> None:
         """A command from the broker: someone toggled a switch or the sound mode.
@@ -251,13 +289,28 @@ class Telemetry:
         _LOGGER.warning("Ignored a command I cannot run: %s <- %r", topic, payload)
 
     def tick(self) -> None:
-        """One pass of the loop: apply commands, expire motions, poll when due."""
+        """One pass of the loop: apply commands, publish queued motion, expire, poll."""
         self._apply_commands()
+        self._publish_pending_motion()
         self._expire_motion()
         now = self._now()
         if self._poll_soon or now >= self._next_poll_at:
             self._poll_soon = False
             self._poll_all()
+
+    def _publish_pending_motion(self) -> None:
+        """Publish the ONs the push thread queued, on this thread, before expiry runs.
+
+        The loop runs a pass a second, so the ON costs that second; the ordering
+        it buys is that motion is published from one thread only, in program
+        order with the state publishes and the expiry it cannot race.
+        """
+        with self._motion_lock:
+            pending = sorted(self._pending_motion)
+            self._pending_motion.clear()
+        if not pending:
+            return
+        self._publish([Published(f"ezviz/{serial}/motion", ON) for serial in pending])
 
     def _apply_commands(self) -> None:
         """Run one queued command, oldest first, at most one a pass.
@@ -318,14 +371,42 @@ class Telemetry:
         started = self._now()
         try:
             statuses = self._client.status_all(self.serials)
+            self._consecutive_poll_failures = 0
         except Exception as err:  # noqa: BLE001
             if session_rejected(err):
                 # The caller (the process loop) exits on this, and the supervisor
                 # renews the session; swallowing it here would publish every
                 # camera offline forever with a healthy-looking process.
                 raise
-            _LOGGER.warning("The status poll failed (%s).", err)
-            statuses = dict.fromkeys(self.serials)
+            # A failed account fetch says the cloud could not be asked, not that
+            # every camera went dark: publishing retained `offline` for all of
+            # them at once made any `to: unavailable` automation flap on every
+            # cloud hiccup, and the next pass flipped them all back. The cameras
+            # keep their last state and availability; a camera that is genuinely
+            # unreadable is the per-camera verdict, on a fetch that did answer.
+            self._consecutive_poll_failures += 1
+            _LOGGER.warning(
+                "The status poll failed (%s); every camera keeps its last state.",
+                err,
+            )
+            if self._consecutive_poll_failures >= SUSTAINED_POLL_FAILURES:
+                # A blip says nothing about the cameras; an outage this long says
+                # the states are stale, and the cameras are marked offline once --
+                # the next successful pass republishes online through its normal
+                # path. Without this, a pushless configuration had no outage
+                # signal at all: the push sensor's word for "no push" and
+                # "cloud down" is the same `off`.
+                _LOGGER.error(
+                    "The status poll has now failed %d passes in a row: the cloud "
+                    "has been unreachable for a while, and every camera is marked "
+                    "offline until a pass succeeds.",
+                    self._consecutive_poll_failures,
+                )
+                for serial in sorted(self.serials):
+                    self._publish([availability_message(serial, online=False)])
+            self._publish([push_discovery_message(self._discovery_prefix)])
+            self._next_poll_at = started + self._poll_interval
+            return
         # The push sensor's discovery rides every poll, like the cameras' own:
         # a fixed retained payload, republished so a broker restart or a
         # connection gap heals on the next pass instead of leaving the sensor
@@ -431,6 +512,38 @@ class _TokenSaver:
             _LOGGER.info("The EZVIZ push worker renewed the session: token stored.")
 
 
+def _discovery_prefix_arg(text: str) -> str:
+    """The same rule the configuration applies, at this door too.
+
+    The supervisor passes a value the configuration already validated; a prefix
+    typed on the command line meets the same rule or the two doors disagree
+    about what silently breaks discovery.
+    """
+    try:
+        return valid_discovery_prefix(text)
+    except ConfigError as err:
+        raise argparse.ArgumentTypeError(str(err)) from err
+
+
+def _positive_seconds(text: str) -> float:
+    """A duration argument that is a finite, strictly positive number of seconds.
+
+    The supervisor passes values the configuration already validated; a value
+    typed on the command line has to meet the same rule or the two doors
+    disagree. A zero interval is a cloud request a second; a NaN one is a
+    deadline that never comes due, and the poll silently stops forever.
+    """
+    try:
+        value = float(text)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number of seconds") from err
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a positive, finite number of seconds"
+        )
+    return value
+
+
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="ezviz-stream-bridge-telemetry",
@@ -448,9 +561,22 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         type=Path,
         help="JSON file with the broker's username and password, when the broker wants them",
     )
-    parser.add_argument("--discovery-prefix", default=DEFAULT_DISCOVERY_PREFIX)
-    parser.add_argument("--poll-interval", type=float, default=TELEMETRY_POLL_INTERVAL_DEFAULT)
-    parser.add_argument("--motion-off-delay", type=float, default=MOTION_OFF_DELAY_DEFAULT)
+    parser.add_argument(
+        "--discovery-prefix", type=_discovery_prefix_arg, default=DEFAULT_DISCOVERY_PREFIX
+    )
+    parser.add_argument(
+        "--published-serials-file",
+        type=Path,
+        default=None,
+        help="JSON list of the serials the previous run discovered, so a camera "
+        "removed from the options is retired on this one",
+    )
+    parser.add_argument(
+        "--poll-interval", type=_positive_seconds, default=TELEMETRY_POLL_INTERVAL_DEFAULT
+    )
+    parser.add_argument(
+        "--motion-off-delay", type=_positive_seconds, default=MOTION_OFF_DELAY_DEFAULT
+    )
     return parser.parse_args(argv)
 
 
@@ -468,7 +594,48 @@ def _read_credentials(path: Path | None) -> tuple[str, str]:
     except (OSError, json.JSONDecodeError) as err:
         _LOGGER.error("Cannot read the MQTT credentials file %s: %s", path, err)
         sys.exit(1)
+    if not isinstance(data, dict):
+        # A file that parses but is not an object is damage the same way an
+        # unreadable one is: a clean one-line exit, not a traceback at start-up.
+        _LOGGER.error(
+            "The MQTT credentials file %s does not hold an object; it is damage, "
+            "not credentials.",
+            path,
+        )
+        sys.exit(1)
     return str(data.get("username") or ""), str(data.get("password") or "")
+
+
+def _read_published_serials(path: Path | None) -> set[str]:
+    """The serials the previous run discovered, or an empty set when nothing is known.
+
+    Read defensively on purpose: a missing file is a first run, and a damaged one
+    is the same as a first run -- no retirements -- rather than a start-up crash.
+    """
+    if path is None:
+        return set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, list):
+        return set()
+    return {str(item) for item in data if isinstance(item, str) and item}
+
+
+def _write_published_serials(path: Path | None, serials: set[str]) -> None:
+    """Record the serials this run discovered, for the next run's retirement."""
+    if path is None:
+        return
+    try:
+        write_owner_only(path, json.dumps(sorted(serials)))
+    except OSError as err:
+        _LOGGER.warning(
+            "Could not record the published cameras in %s (%s): a camera removed "
+            "from the options will not be retired on the next start.",
+            path,
+            err,
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -522,6 +689,27 @@ def main(argv: list[str] | None = None) -> int:
     username, password = _read_credentials(args.mqtt_credentials_file)
     broker = _connect_broker(args, telemetry, username, password)
     telemetry._publish = _BrokerPublish(broker)  # noqa: SLF001 - same module wiring
+
+    # Retire the cameras the previous run published and this one does not
+    # configure, then record this run's: the file beside the token is what makes
+    # the removal of a camera from the options visible on the broker at all.
+    removed = _read_published_serials(args.published_serials_file) - set(args.serials)
+    if removed:
+        telemetry.retire(removed)
+    if not removed or broker.is_connected():
+        # Recorded only when the broker is there to have taken the retirement:
+        # the retire messages are the one publish this process never repeats,
+        # so a retirement that went nowhere must stay in the file and be retried
+        # by the next start -- the empty retained payloads are idempotent. The
+        # residual is QoS 0's own: a publish the broker accepted and then lost
+        # before flushing stays lost, exactly like every other message class.
+        _write_published_serials(args.published_serials_file, set(args.serials))
+    else:
+        _LOGGER.warning(
+            "The broker connection is down; the retirement of %d removed camera(s) "
+            "is not recorded and will be retried on the next start.",
+            len(removed),
+        )
 
     push = _connect_push(client, telemetry)
 

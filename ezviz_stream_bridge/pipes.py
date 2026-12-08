@@ -152,6 +152,11 @@ class _VideoPipe:
         self._stream = stream
         self._fd = stream.fileno()
         os.set_blocking(self._fd, False)
+        # The same discipline the audio's pipe keeps: held around every syscall on the
+        # descriptor, so a close from the teardown cannot land between the drain's
+        # closed check and its write -- where the descriptor could already have been
+        # released and its number handed to an unrelated socket or pipe.
+        self._lock = threading.Lock()
         self._pending: deque[bytes] = deque()
         self._pending_bytes = 0
         self.dropped = 0
@@ -160,40 +165,52 @@ class _VideoPipe:
 
     def write(self, chunk: bytes) -> None:
         """Queue one chunk, whole, and try the descriptor: what fits goes now, the rest waits."""
-        if self._closed:
-            raise BrokenPipeError("the video pipe is closed")
-        self._pending.append(chunk)
-        self._pending_bytes += len(chunk)
-        while self._pending_bytes > _VIDEO_PENDING_BYTES and len(self._pending) > 1:
-            self.dropped_chunks += 1
-            self.dropped += len(self._pending[0])
-            self._pending_bytes -= len(self._pending[0])
-            self._pending.popleft()
-        self._drain()
+        with self._lock:
+            if self._closed:
+                raise BrokenPipeError("the video pipe is closed")
+            self._pending.append(chunk)
+            self._pending_bytes += len(chunk)
+            while self._pending_bytes > _VIDEO_PENDING_BYTES and len(self._pending) > 1:
+                self.dropped_chunks += 1
+                self.dropped += len(self._pending[0])
+                self._pending_bytes -= len(self._pending[0])
+                self._pending.popleft()
+            self._drain()
 
     def flush(self) -> None:
         """Try the descriptor again. The pump calls this on every packet, like the audio's."""
-        self._drain()
+        with self._lock:
+            self._drain()
 
     def close(self) -> None:
         """End the input: what the descriptor has is all FFmpeg gets, and it reads EOF after.
 
         The queue is dropped rather than flushed because the session is over and the reader
         behind it -- FFmpeg -- is about to be asked to exit; the bytes still queued belong in
-        the same count as the dropped ones.
+        the same count as the dropped ones. The closed flag is set before the wrapper is
+        released, under the lock, so a drain that lost the race finds the flag and never
+        writes to the descriptor number again -- that number may already belong to
+        something else.
         """
-        self._closed = True
-        self.dropped += self._pending_bytes
-        self.dropped_chunks += len(self._pending)
-        self._pending.clear()
-        self._pending_bytes = 0
-        with suppress(OSError):
-            self._stream.close()
-        self._fd = -1
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self.dropped += self._pending_bytes
+            self.dropped_chunks += len(self._pending)
+            self._pending.clear()
+            self._pending_bytes = 0
+            with suppress(OSError):
+                self._stream.close()
+            self._fd = -1
 
     def _drain(self) -> None:
         """Write what fits, oldest first, and keep the rest. A reader that is gone raises,
-        so the session ends the way a blocking stdin's BrokenPipeError ended it."""
+        so the session ends the way a blocking stdin's BrokenPipeError ended it.
+
+        Called with the lock held: the closed check and the syscall are one
+        unbreakable pair.
+        """
         if self._closed:
             return
         while self._pending:

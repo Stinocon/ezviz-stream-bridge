@@ -24,6 +24,7 @@ from ezviz_stream_bridge.telemetry_model import (
     motion_should_be_off,
     push_discovery_message,
     push_state_message,
+    retired_camera_messages,
     retired_discovery_messages,
     sound_mode_command,
     state_messages,
@@ -368,3 +369,37 @@ def test_a_sound_mode_reading_the_select_cannot_show_is_not_published() -> None:
     messages = state_messages(status, motion_active=False)
 
     assert not [m for m in messages if "alarm_sound_mod" in m.topic]
+
+
+def test_retired_camera_messages_cover_every_entity_and_availability() -> None:
+    """The retirement for a removed camera reaches everything ever discovered for it.
+
+    A camera deleted from the options leaves retained discovery configs and a
+    retained `online` availability on the broker. The retirement has to cover
+    the whole fixed entity set, the switches, the sound mode and both
+    generations of the alarm picture -- a superset, because an empty retained
+    payload on a topic nobody owns is a no-op.
+    """
+    messages = retired_camera_messages("GONE12345")
+    topics = {message.topic for message in messages}
+
+    assert topics >= {
+        "homeassistant/binary_sensor/ezviz_GONE12345_motion/config",
+        "homeassistant/binary_sensor/ezviz_GONE12345_encrypted/config",
+        "homeassistant/sensor/ezviz_GONE12345_battery_level/config",
+        "homeassistant/sensor/ezviz_GONE12345_firmware_version/config",
+        "homeassistant/switch/ezviz_GONE12345_light/config",
+        "homeassistant/switch/ezviz_GONE12345_privacy/config",
+        "homeassistant/select/ezviz_GONE12345_alarm_sound_mod/config",
+        "homeassistant/sensor/ezviz_GONE12345_last_alarm_pic/config",
+        "homeassistant/image/ezviz_GONE12345_last_alarm_pic/config",
+    }
+    configs = [message for message in messages if message.topic != "ezviz/GONE12345/availability"]
+    assert all(message.payload == "" and message.retain for message in configs)
+
+
+def test_retired_camera_messages_mark_the_camera_offline() -> None:
+    messages = retired_camera_messages("GONE12345")
+    availability = [m for m in messages if m.topic == "ezviz/GONE12345/availability"]
+
+    assert availability and availability[0].payload == "offline" and availability[0].retain

@@ -259,3 +259,45 @@ def test_a_guard_file_that_is_not_utf8_disarms_instead_of_crashing(tmp_path: Pat
     store = _store(tmp_path)
 
     assert store.ensure(FakeClient(), SERIAL, now=lambda: 0.0) == "the-media-key"
+
+
+def test_a_refused_code_is_not_retried_before_the_day_is_out(tmp_path: Path) -> None:
+    """A stale code left in the options cannot re-ask the cloud on every restart.
+
+    The code bypasses the day-guard because the owner answering the email has
+    minutes to do it in -- but that argument covers a FRESH code, not one the
+    cloud already refused. A wrong or stale code sitting in the options re-asked
+    on every proxy start, and each refusal may cost the owner another email.
+    The guard now remembers the code it refused (hashed) and gives a repeated
+    one the same day it gives the codeless request.
+    """
+    store = _store(tmp_path)
+    refused = FakeClient(fail_with=EzvizAuthVerificationCode("MFA code required"))
+
+    assert store.ensure(refused, SERIAL, code="654321", now=lambda: 1_000_000.0) is None
+    assert len(refused.calls) == 1
+
+    # The same code, an hour later: the cloud already refused it once.
+    assert store.ensure(refused, SERIAL, code="654321", now=lambda: 1_000_000.0 + 3600) is None
+    assert len(refused.calls) == 1, "a repeated refused code must not reach the cloud"
+
+    # A different code is the owner answering a fresh email: it asks.
+    assert store.ensure(refused, SERIAL, code="654322", now=lambda: 1_000_000.0 + 3660) is None
+    assert len(refused.calls) == 2
+
+
+def test_alternating_two_wrong_codes_does_not_re_ask_the_cloud(tmp_path: Path) -> None:
+    """The guard remembers every code it refused, not just the last one.
+
+    A single-slot record was defeated by alternation: refuse C1, refuse C2, and
+    C1 is forgotten -- one cloud refusal per switch, which is exactly the storm
+    the guard exists for, reached by a user trying their two candidate codes
+    in turn.
+    """
+    store = _store(tmp_path)
+    refused = FakeClient(fail_with=EzvizAuthVerificationCode("MFA code required"))
+
+    for code in ("111111", "222222", "111111", "222222"):
+        assert store.ensure(refused, SERIAL, code=code, now=lambda: 1_000_000.0) is None
+
+    assert len(refused.calls) == 2, "the second round of each code must not re-ask"

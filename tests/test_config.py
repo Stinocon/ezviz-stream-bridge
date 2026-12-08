@@ -409,3 +409,34 @@ def test_an_options_file_that_is_not_utf8_is_a_config_error_not_a_traceback(
 
     with pytest.raises(ConfigError, match="not valid UTF-8"):
         load_options(path)
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "home assistant",  # a space splits nothing in MQTT; the topic is invalid
+        "homeassistant/",  # a trailing slash doubles the separator
+        "/homeassistant",  # so does a leading one
+        "homeassistant/#",  # a wildcard is a subscription's grammar, not a topic's
+        "homeassistant/+",  # same
+        "$homeassistant",  # $-prefixed topics are the broker's own
+    ],
+)
+def test_an_mqtt_illegal_discovery_prefix_is_refused(prefix: str) -> None:
+    """A typo'd prefix is a config error at load, not a telemetry that never discovers.
+
+    A prefix with a space, a wildcard or a stray slash produces discovery topics
+    that never match Home Assistant's subscription: every entity silently fails
+    to appear, which reads as "telemetry broken" instead of "prefix typo'd".
+    Multi-level prefixes stay legal -- Home Assistant's own prefix is
+    configurable, and someone may have pointed it at a deeper topic.
+    """
+    with pytest.raises(ConfigError, match="discovery"):
+        BridgeConfig.from_options(_options(mqtt_host="127.0.0.1", mqtt_discovery_prefix=prefix))
+
+
+def test_a_multi_level_discovery_prefix_is_accepted() -> None:
+    config = BridgeConfig.from_options(
+        _options(mqtt_host="127.0.0.1", mqtt_discovery_prefix="home/assistant")
+    )
+    assert config.mqtt_discovery_prefix == "home/assistant"

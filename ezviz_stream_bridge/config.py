@@ -48,6 +48,35 @@ class ConfigError(Exception):
     """The add-on options cannot be turned into a usable configuration."""
 
 
+def valid_discovery_prefix(value: Any) -> str:
+    """The MQTT discovery prefix, refused when it cannot ever match a subscription.
+
+    Shared by the configuration and the telemetry's command line, so the two
+    doors cannot disagree about what a prefix is. A prefix with a space, a
+    wildcard or a stray slash produces discovery topics that are invalid or
+    never match Home Assistant's subscription: every entity silently fails to
+    appear, which reads as "telemetry broken" rather than "prefix typo'd" --
+    so it is a configuration error at load, not a runtime mystery.
+    Multi-level prefixes stay legal: Home Assistant's own prefix is
+    configurable, and a deeper topic is a legitimate choice.
+    """
+    prefix = str(value or "").strip() or "homeassistant"
+    if (
+        any(char in prefix for char in (" ", "#", "+"))
+        or prefix.startswith("$")
+        or prefix.startswith("/")
+        or prefix.endswith("/")
+        or any(not char.isprintable() for char in prefix)
+    ):
+        raise ConfigError(
+            f"mqtt_discovery_prefix {prefix!r} is not a legal MQTT topic level: "
+            "spaces, wildcards and leading/trailing slashes produce topics "
+            "Home Assistant's discovery never matches. Multi-level prefixes "
+            "like 'home/assistant' are fine."
+        )
+    return prefix
+
+
 class CameraConfigError(ConfigError):
     """A configuration problem that is about which cameras are listed.
 
@@ -213,10 +242,7 @@ class BridgeConfig:
             mqtt_port=cls._as_port(options.get("mqtt_port"), "mqtt_port"),
             mqtt_username=str(options.get("mqtt_username") or "").strip(),
             mqtt_password=str(options.get("mqtt_password") or ""),
-            mqtt_discovery_prefix=str(
-                options.get("mqtt_discovery_prefix") or ""
-            ).strip()
-            or "homeassistant",
+            mqtt_discovery_prefix=cls._discovery_prefix(options.get("mqtt_discovery_prefix")),
             telemetry_poll_interval=cls._as_positive_seconds(
                 options.get("telemetry_poll_interval"), "telemetry_poll_interval"
             ),
@@ -267,6 +293,10 @@ class BridgeConfig:
                 f"{option} must be a number of seconds greater than zero: {value!r}"
             )
         return seconds
+
+    @classmethod
+    def _discovery_prefix(cls, value: Any) -> str:
+        return valid_discovery_prefix(value)
 
     @classmethod
     def _as_port(cls, value: Any, option: str) -> int:

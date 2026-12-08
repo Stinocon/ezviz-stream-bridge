@@ -33,6 +33,7 @@ import json
 import logging
 import math
 import select
+import signal
 import socket
 import threading
 import time
@@ -61,6 +62,11 @@ _LOGGER = logging.getLogger(__name__)
 # How often the peer watchdog looks at the request socket. Half a second is far below
 # any downstream timeout that matters and costs two syscalls per second per connection.
 PEER_POLL_INTERVAL = 0.5
+
+# How long a connection gets to send its request line and headers. Only the request
+# itself: once the stream is under way the handler writes, and a slow consumer is the
+# subscriber buffer's business, not this one.
+REQUEST_READ_TIMEOUT = 30.0
 
 # How long a new VTM session is withheld after a wake-up that did not deliver. A timeout
 # means the camera went offline mid-stream and is back to sleep; no video within the budget
@@ -147,6 +153,7 @@ class ProxyServer(ThreadingHTTPServer):
         self._active_lock = threading.Lock()
         self._sessions: set[CloudSession] = set()
         self._restart_requested = False
+        self._draining = False
         super().__init__(address, _ProxyHandler)
         self.hub = StreamHub(
             make_session=self._make_session,
@@ -164,7 +171,7 @@ class ProxyServer(ThreadingHTTPServer):
         with self._active_lock:
             self._sessions_opened += 1
             self._last_connection_id = conn_id
-        return CloudSession(
+        session = CloudSession(
             self.client,
             self.serial,
             ffmpeg_path=self.ffmpeg_path,
@@ -175,6 +182,15 @@ class ProxyServer(ThreadingHTTPServer):
             on_event=self._on_session_event,
             media_key=self.media_key,
         )
+        if self.draining:
+            # The drain began while this consumer was still arriving -- past the
+            # 503, or parked in the hub's wait on a session the drain was about to
+            # abort. Handing the session out already finished keeps the hub's
+            # bookkeeping intact while the producer never opens a VTM session: no
+            # wake-up attempt during a shutdown, and the consumer's close line
+            # names the reason.
+            session.abort("shutting down")
+        return session
 
     def _on_session_event(self, event: str, elapsed: float) -> None:
         """Session milestones, logged as they happen; a delivered frame clears the failures.
@@ -263,6 +279,23 @@ class ProxyServer(ThreadingHTTPServer):
                 return
             self._restart_requested = True
         threading.Thread(target=self.shutdown, name="proxy-restart", daemon=True).start()
+
+    def begin_drain(self) -> None:
+        """Refuse new stream consumers: the drain is running and nothing will serve them.
+
+        Set before `end_sessions`, so a handler that finished parsing its headers just
+        as `serve_forever` stopped cannot subscribe to a hub whose next session nothing
+        will ever abort -- a wake-up attempt during a shutdown, ending in a producer
+        killed mid-flight with no close line of its own.
+        """
+        with self._active_lock:
+            self._draining = True
+
+    @property
+    def draining(self) -> bool:
+        """True once the drain has begun and new stream consumers are refused."""
+        with self._active_lock:
+            return self._draining
 
     def end_sessions(self, reason: str) -> None:
         """Abort every session still in flight. Non-blocking: each one tears itself down."""
@@ -363,9 +396,26 @@ def watch_peer(sock: socket.socket, stop: threading.Event, on_gone: Callable[[],
         # keeps this from becoming a spin.
 
 
-# Headers a consumer may carry that are its own credentials, never the bridge's to
-# publish: named at debug level, redacted whatever they contain.
-_SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
+# The headers logged by value at debug: the few a stream consumer legitimately carries
+# that say something about the consumer itself. Everything else is named and redacted
+# whatever it holds -- a custom credential header (X-Api-Key, a vendor token) is
+# indistinguishable from noise, and the log is the one artifact users are asked to
+# paste. A deny list was the earlier shape, and it guessed which names consumers
+# would pick for their credentials; this side does not have to guess.
+_LOGGABLE_HEADERS = frozenset(
+    {"user-agent", "host", "accept", "range", "referer", "connection", "content-length"}
+)
+
+
+def _single_line(value: str) -> str:
+    """Flatten a header value onto one line.
+
+    A folded (obs-fold) header survives `http.client`'s parser with its CRLF
+    embedded, so a client can put arbitrary text -- fake timestamps, fake
+    severities, fake events -- into lines the log would then carry as its own.
+    One flattened line says what the client sent without lending it a line.
+    """
+    return " ".join(value.split())
 
 # How a session's abort reason reads in the connection log.
 _REASONS = {
@@ -479,6 +529,12 @@ def _on_cloud_error(server: ProxyServer, conn_id: int, err: PyEzvizError) -> str
 class _ProxyHandler(BaseHTTPRequestHandler):
     server_version = "ezviz-stream-bridge/1"
     protocol_version = "HTTP/1.1"
+    # A client that connects and never sends its request line would park a handler
+    # thread and a socket forever -- invisible in the connection log, because
+    # `do_GET` and its lines never ran. The stdlib applies this to the accepted
+    # socket and turns the expiry into a discarded connection, which bounds every
+    # half-open connection to one timeout's worth of thread.
+    timeout = REQUEST_READ_TIMEOUT
 
     def do_GET(self) -> None:  # noqa: N802, PLR0912, PLR0915 - one complete HTTP lifecycle
         server = cast(ProxyServer, self.server)
@@ -490,7 +546,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 "[HTTP] conn=%d status from=%s ua=%s",
                 server.next_id(),
                 self.client_address[0],
-                self.headers.get("User-Agent", "-"),
+                _single_line(self.headers.get("User-Agent", "-")),
             )
             # The status client going away mid-answer is the same outcome as a stream
             # client that disconnects, and at status size there is nothing worth a log line.
@@ -501,9 +557,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.send_error(404, "Stream not found")
             return
 
+        if server.draining:
+            self.send_error(503, "Shutting down")
+            return
         conn_id = server.next_id()
         peer = f"{self.client_address[0]}:{self.client_address[1]}"
-        user_agent = self.headers.get("User-Agent", "-")
+        # Flattened: a folded User-Agent carries the CRLFs that would forge log lines,
+        # and this line is the one every diagnosis starts from.
+        user_agent = _single_line(self.headers.get("User-Agent", "-"))
         active = server.opened()
         started = time.monotonic()
         _LOGGER.info(
@@ -517,12 +578,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if self.headers and _LOGGER.isEnabledFor(logging.DEBUG):
             for name, value in self.headers.items():
                 # A consumer may send credentials of its own -- a go2rtc source with a
-                # user:password URL puts one in Authorization -- and the log is the one
-                # place users are asked to paste. Those headers are named, not shown.
-                if name.lower() in _SENSITIVE_HEADERS:
+                # user:password URL puts one in Authorization, and anything outside the
+                # allowlist may be one under a name this bridge has never seen. Those
+                # are named, not shown; the ones that are shown are flattened, because
+                # a folded header value carries the CRLFs that would forge log lines.
+                if name.lower() not in _LOGGABLE_HEADERS:
                     _LOGGER.debug("[HTTP] conn=%d header %s: <redacted>", conn_id, name)
                     continue
-                _LOGGER.debug("[HTTP] conn=%d header %s: %s", conn_id, name, value)
+                _LOGGER.debug("[HTTP] conn=%d header %s: %s", conn_id, name, _single_line(value))
 
         subscription: Subscription | None = None
         stop_watching = threading.Event()
@@ -636,6 +699,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # its own richer connect/close lines above, and the default one would duplicate
         # them without the id, the source address or the User-Agent.
         return
+
+    def log_error(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib signature
+        # The stdlib's own diagnostics -- a request that timed out mid-headers, a
+        # request line it could not parse -- are the only trace a probe leaves, and
+        # `log_message` above would swallow them whole. Debug level: a port being
+        # probed is worth a line when you are looking for it, not on every run.
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            _LOGGER.debug(
+                "[HTTP] from=%s %s",
+                self.client_address[0],
+                format % args,
+            )
 
 
 def _load_client(token_file: Path, region: str) -> EzvizClient:
@@ -758,6 +833,16 @@ def _load_media_key(path: Path, serial: str) -> str | None:
     return value
 
 
+def _stop_serving(server: ProxyServer) -> None:
+    """What SIGTERM runs: the same stop `request_restart` asks for, from a thread.
+
+    `shutdown()` blocks until `serve_forever()` has returned, and a signal handler
+    runs on the main thread -- inside that very loop -- so the blocking call goes
+    to a thread of its own and the handler returns at once.
+    """
+    threading.Thread(target=server.shutdown, name="proxy-stop", daemon=True).start()
+
+
 def main(argv: list[str] | None = None) -> int:
     """Serve one camera's stream until terminated. Returns a process exit code."""
     args = _parse_args(argv)
@@ -816,6 +901,13 @@ def main(argv: list[str] | None = None) -> int:
         "Parameter-set cache starts cold: a mid-GOP join may produce no video until a "
         "session opens the stream with its own parameter sets."
     )
+    # s6 stops the add-on with SIGTERM. Without a handler the default disposition kills
+    # the process where it stands -- no close lines, no drain, and the supervisor's
+    # 10-second grace never engages -- so the signal is routed into the same clean stop
+    # a rejected session takes. In a non-main thread there is no signal machinery to
+    # install it with; the supervisor always runs this process in its own main thread.
+    with contextlib.suppress(ValueError):
+        signal.signal(signal.SIGTERM, lambda *_args: _stop_serving(server))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -824,19 +916,20 @@ def main(argv: list[str] | None = None) -> int:
         server.shutdown()
         server.server_close()
 
-    if not server.restart_requested:
-        return 0
-
-    # The listening socket is closed, so no new stream can start on the dead session. The ones
-    # already running are ended here rather than by the exit, so each logs how it closed.
-    server.end_sessions("session expired")
+    # The listening socket is closed, so no new stream can start on the dead session.
+    # The ones already running are ended here rather than by the exit, so each one logs
+    # how it closed -- on a step-aside for a new login as much as on a plain stop. The
+    # drain gate is armed first: a consumer still arriving must not open a session
+    # nothing downstream will ever end.
+    server.begin_drain()
+    server.end_sessions("session expired" if server.restart_requested else "finished")
     if not server.wait_idle(RESTART_DRAIN):
         _LOGGER.warning(
             "Proxy for %s: streams still open after %.0fs; exiting anyway.",
             args.serial,
             RESTART_DRAIN,
         )
-    return SESSION_REJECTED_EXIT
+    return SESSION_REJECTED_EXIT if server.restart_requested else 0
 
 
 if __name__ == "__main__":

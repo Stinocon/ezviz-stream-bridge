@@ -405,6 +405,11 @@ def test_telemetry_is_supervised_when_mqtt_is_configured(
     # Every camera is passed, because the status poll walks the same list.
     assert command[command.index("--serial") + 1] == "BB1234567"
     assert command[command.index("--mqtt-host") + 1] == "core-mosquitto"
+    # The file that remembers which serials were published: it is what lets the
+    # next start retire the discovery of a camera the options removed.
+    published = Path(command[command.index("--published-serials-file") + 1])
+    assert published.name == "ezviz_published_serials.json"
+    assert published.parent == supervisor._tokens.path.parent
 
 
 def test_telemetry_credentials_travel_as_a_file_not_a_flag(

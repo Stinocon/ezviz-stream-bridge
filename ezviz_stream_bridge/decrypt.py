@@ -336,9 +336,11 @@ class PsVideoDecryptor:
             # that carries no length -- so what it still holds is passed through as it
             # arrived, undecrypted like the rest of that packet, and the buffer stays
             # bounded. Whatever the stream sends next is scanned for start codes afresh.
-            # The NAL's held bytes come first: they belong to the payload the walk
-            # was inside, which is earlier in the stream than the packet tail that
-            # never completed -- the same order the bytes arrived in.
+            # The NAL's held bytes are orphans by design: they are emitted here, after
+            # the packets the walk already emitted into `out`, which places them later
+            # than their stream position. The stream was already malformed enough to
+            # park the walker for 2 MiB; a demuxer scanning for the next start code
+            # skips the stray tail, and the walk realigns at the next packet.
             out += self._nal.flush() + bytes(self._pending)
             self._pending.clear()
         return out

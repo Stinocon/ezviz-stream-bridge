@@ -630,3 +630,151 @@ def test_the_cooldown_duration_doubles_and_caps_honestly(
     """One computation, three properties: doubling, a cap that never shortens the
     configured base, and an exponent that cannot overflow however long the outage."""
     assert proxy_module._cooldown_duration(base, failures) == expected
+
+
+# -- adversarial round 0.3.5: the HTTP surface -------------------------------------------------
+
+
+def test_a_silent_connection_is_not_parked_forever(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A client that connects and sends nothing must lose its handler thread.
+
+    Without a read timeout the handler blocks in `readline` forever -- a parked
+    thread and socket per connection, invisible in the connection log because
+    `do_GET` never ran. On a mapped port that is an unauthenticated exhaustion
+    vector the log cannot even see.
+    """
+    # The production default, not something the test installs: without it the
+    # socket never times out and the handler thread is parked for its life.
+    assert proxy_module._ProxyHandler.timeout is not None
+    monkeypatch.setattr(proxy_module._ProxyHandler, "timeout", 0.5)
+    result, thread = _serve(monkeypatch, tmp_path)
+    try:
+        port = result["server"].server_address[1]
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+            conn.settimeout(5)
+            # The server hangs up on a client that never sent a request line.
+            assert conn.recv(4096) == b""
+    finally:
+        result["server"].shutdown()
+        thread.join(timeout=5)
+
+
+def test_the_sigterm_handler_stops_serving(server: ProxyServer) -> None:
+    """SIGTERM must reach the drain path, not kill the process where it stands.
+
+    The handler's action is the same one `request_restart` takes: `shutdown()`
+    from a thread of its own, because a signal handler runs on the main thread
+    inside `serve_forever` and a blocking call there would never return.
+    """
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    assert serving.is_alive()
+
+    proxy_module._stop_serving(server)
+
+    serving.join(timeout=5)
+    assert not serving.is_alive(), "the SIGTERM action must end serve_forever"
+
+
+def test_client_headers_are_redacted_sanitized_and_limited(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The log is the artifact users paste: nothing a client sends may forge or leak it.
+
+    A folded (obs-fold) header value survives parsing with its CRLF embedded, so a
+    client can inject fake log lines through the User-Agent -- and a credential in
+    a custom header was printed verbatim at debug. Values are flattened to one line,
+    and only a known-safe few are logged by value at all.
+    """
+    caplog.set_level(logging.DEBUG)
+
+    class Streaming:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            self.metrics = SessionMetrics()
+            self.abort_reason: str | None = None
+            self.stopped = threading.Event()
+
+        def abort(self, reason: str) -> None:
+            self.abort_reason = self.abort_reason or reason
+            self.stopped.set()
+
+        def run(self, output: object) -> None:
+            self.stopped.wait(5)
+
+    monkeypatch.setattr(proxy_module, "CloudSession", Streaming)
+    result, thread = _serve(monkeypatch, tmp_path)
+    try:
+        port = result["server"].server_address[1]
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+            conn.sendall(
+
+                    b"GET /BB1234567.ts HTTP/1.1\r\n"
+                    b"Host: test\r\n"
+                    b"User-Agent: probe\r\n 2026-01-01 [ERROR] forged event\r\n"
+                    b"X-Api-Key: broker-secret\r\n"
+                    b"\r\n"
+
+            )
+            conn.settimeout(2)
+            conn.recv(4096)
+    finally:
+        result["server"].shutdown()
+        thread.join(timeout=5)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert not any("broker-secret" in message for message in messages), (
+        "a custom header's value must never reach the log"
+    )
+    assert not any("\n" in message or "\r" in message for message in messages), (
+        "a folded header must not inject log lines"
+    )
+    lowered = [message.lower() for message in messages]
+    redacted = [message for message in lowered if "x-api-key" in message]
+    assert redacted and "<redacted>" in redacted[0]
+    shown = [message for message in lowered if "user-agent" in message]
+    assert shown and "probe 2026-01-01" in shown[0], (
+        "a folded User-Agent is flattened, not hidden: it still names the client"
+    )
+
+
+def test_a_late_subscriber_is_refused_once_the_drain_begins(server: ProxyServer) -> None:
+    """A consumer that arrives during the drain must not open a session nothing will end.
+
+    The drain aborts the sessions it can see; a handler that subscribes after it
+    runs would create a producer no later step ever aborts -- a camera wake-up
+    attempt during a shutdown, killed mid-flight with no close line.
+    """
+    server.begin_drain()
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.request("GET", "/BB1234567.ts")
+        response = conn.getresponse()
+        assert response.status == 503
+        response.read()
+        conn.close()
+    finally:
+        server.shutdown()
+        serving.join(timeout=5)
+
+
+def test_the_stop_path_arms_the_drain_gate_itself(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """`main`'s own stop path has to arm the gate the late-subscriber refusal reads.
+
+    The gate exists in two pieces -- the flag, and the call that sets it -- and
+    the call lived only in a test until round 3 caught that: `main` never armed
+    it, and the refusal was dead code on the real path.
+    """
+    result, thread = _serve(monkeypatch, tmp_path)
+    server = result["server"]
+
+    server.shutdown()
+    thread.join(timeout=10)
+
+    assert not thread.is_alive()
+    assert server.draining, "the stop path must arm the drain gate itself"

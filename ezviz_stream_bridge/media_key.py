@@ -39,6 +39,11 @@ _LOGGER = logging.getLogger(__name__)
 # account owner a verification email.
 CLOUD_KEY_ATTEMPT_INTERVAL = 24 * 3600.0
 
+# How many refused elevation codes the guard remembers per camera. A user
+# debugging by trying their two candidate codes in turn must not buy one cloud
+# refusal (and plausibly one email) per switch.
+_REFUSED_CODE_MEMORY = 3
+
 
 def _as_timestamp(value: Any) -> float | None:
     """A guard entry as a timestamp, or None when it is absent or corrupt.
@@ -57,6 +62,35 @@ def _as_timestamp(value: Any) -> float | None:
 def _serial_fingerprint(serial: str) -> str:
     """A truncated digest of the serial, for the guard file: serials are identifying."""
     return hashlib.sha256(serial.encode()).hexdigest()[:16]
+
+
+def _code_digest(code: str) -> str:
+    """A truncated digest of an elevation code, for the guard file.
+
+    The code is a credential the same way the key is, so it is stored hashed,
+    never as it was typed -- the guard only needs to recognise the SAME code
+    when it sees it again, not to know it.
+    """
+    return hashlib.sha256(code.encode()).hexdigest()[:16]
+
+
+def _refused_code_key(fingerprint: str) -> str:
+    """The guard-file key holding the digests of the codes the cloud refused."""
+    return f"{fingerprint}#refused-code"
+
+
+def _refused_codes(record: Any) -> list[str]:
+    """The remembered refused-code digests, whatever shape the file holds.
+
+    A list is what the store writes; a bare string is the single-record shape an
+    earlier version wrote, and reading it back keeps its refusals remembered.
+    Anything else is damage, and damage remembers nothing.
+    """
+    if isinstance(record, str):
+        return [record]
+    if isinstance(record, list):
+        return [item for item in record if isinstance(item, str)]
+    return []
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -121,7 +155,7 @@ class MediaKeyStore:
             )
             return code
 
-    def ensure(
+    def ensure(  # noqa: PLR0911, PLR0915 - one way out and one statement per refusal shape
         self,
         client: Any,
         serial: str,
@@ -142,6 +176,8 @@ class MediaKeyStore:
                 return stored
 
             fingerprint = _serial_fingerprint(serial)
+            refused_code_key = _refused_code_key(fingerprint)
+            code_digest = _code_digest(code) if code else None
             attempts = _read_json(self._guard_path)
             if code is None:
                 # The guard's check belongs to the refusal that emails the owner; a
@@ -157,6 +193,28 @@ class MediaKeyStore:
                         "day ago and it wanted a verification code; not asking again "
                         "before %s. Fill the media_key_code option with the code from "
                         "EZVIZ's email to pass the check.",
+                        serial,
+                        retry_at,
+                    )
+                    return None
+            elif code_digest in _refused_codes(attempts.get(refused_code_key)):
+                # The minutes-fresh argument covers a code answering a fresh email,
+                # not one the cloud already refused: a wrong or stale code left in
+                # the options would re-ask on every restart, and each refusal may
+                # cost the owner another email. Every code the cloud refused is
+                # remembered, so alternating between two wrong ones buys nothing
+                # either; a code the guard has never seen -- the owner answering a
+                # new email -- still asks at once.
+                last = _as_timestamp(attempts.get(fingerprint))
+                if last is not None and now() - last < CLOUD_KEY_ATTEMPT_INTERVAL:
+                    retry_at = time.strftime(
+                        "%Y-%m-%d %H:%M", time.localtime(last + CLOUD_KEY_ATTEMPT_INTERVAL)
+                    )
+                    _LOGGER.warning(
+                        "Camera %s: the cloud already refused this media_key_code; "
+                        "not asking again with the same one before %s. The code "
+                        "EZVIZ emails expires in minutes: put a fresh one in "
+                        "media_key_code, or set the camera's verification_code.",
                         serial,
                         retry_at,
                     )
@@ -184,6 +242,27 @@ class MediaKeyStore:
             try:
                 key = client.get_cam_key(serial, smscode=code or None)
             except EzvizAuthVerificationCode as err:
+                if code_digest is not None:
+                    # Remember WHICH code was refused, hashed: a restart loop with
+                    # the same stale code in the options must not re-ask per
+                    # cycle. The latch above already holds the day this refusal
+                    # bought; this record is what makes it apply to the code too.
+                    try:
+                        guard = _read_json(self._guard_path)
+                        remembered = _refused_codes(guard.get(refused_code_key))
+                        remembered.append(code_digest)
+                        guard[refused_code_key] = remembered[-_REFUSED_CODE_MEMORY:]
+                        write_owner_only(self._guard_path, json.dumps(guard))
+                    except (OSError, ValueError) as err:
+                        # Said, not swallowed: a guard that silently failed to
+                        # persist is a re-ask storm with no line explaining it.
+                        _LOGGER.warning(
+                            "Camera %s: the refused-code record could not be "
+                            "written (%s); a restart with the same code will ask "
+                            "the cloud again.",
+                            serial,
+                            err,
+                        )
                 _LOGGER.error(
                     "Camera %s: the cloud wants a verification code before releasing "
                     "the media key (%s). EZVIZ has sent one to the account owner: put it "
@@ -251,7 +330,9 @@ class MediaKeyStore:
         """Open the guard again: whatever latched it did not end in an email."""
         try:
             attempts = _read_json(self._guard_path)
-            if attempts.pop(fingerprint, None) is not None:
+            removed = attempts.pop(fingerprint, None) is not None
+            removed = attempts.pop(_refused_code_key(fingerprint), None) is not None or removed
+            if removed:
                 write_owner_only(self._guard_path, json.dumps(attempts))
         except (OSError, ValueError):
             # Nothing to unlatch that a writable guard file would not fix, and the
