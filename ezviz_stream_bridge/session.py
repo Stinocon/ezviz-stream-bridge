@@ -793,13 +793,17 @@ class CloudSession:
                 return _PayloadPlan(
                     transport, found_codec, found_codec, found_type, packets
                 )
-            if self._saw_encrypted and self._prefix_claims_parameter_sets(packets):
-                # The prefix arrived on the encrypted channel carrying units whose
-                # clear headers say they are parameter sets, and the stored key made
-                # none of them read, so the refusal is about the key, not about a
-                # join -- and the message says the one thing that helps. Without it
-                # this path fell through to the `mpeg` demuxer in silence, and a
-                # stale cloud key read on the wire as "no parameter sets".
+            if self._prefix_claims_parameter_sets(packets):
+                # The prefix carries units whose clear headers say they are
+                # parameter sets, and neither the clear reading nor the stored
+                # key made them read, so the refusal is about the key, not
+                # about a join -- a join's prefix is slices, never sets. The
+                # channel flag is deliberately not part of this verdict: some
+                # encrypted cameras (a C6N, measured) stream their encrypted
+                # content on the plain STREAM channel, and hanging the verdict
+                # on it kept this message silent for exactly those. Without
+                # the message a stale cloud key read on the wire as "no
+                # parameter sets", and advice pointed at the wrong problem.
                 self._rtp_key_refused = True
                 _LOGGER.warning(
                     "[FFmpeg] %sthe stored media key does not look like this camera's: "

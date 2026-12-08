@@ -2569,6 +2569,44 @@ def test_an_encrypted_h264_rtp_stream_names_a_key_that_does_not_decrypt(
     )
 
 
+def test_a_wrong_key_is_named_even_when_the_camera_streams_on_the_clear_channel(
+    vtm, fake_ffmpeg, caplog
+) -> None:
+    """Some encrypted cameras use the plain STREAM channel, not ENCRYPTED_STREAM.
+
+    Measured on a C6N with Video Encryption on: its packets carry the encrypted
+    channel's content over the regular stream channel, so `packet.encrypted` is
+    False and the channel flag cannot be what the wrong-key verdict hangs on.
+    The parameter-set shapes are the evidence that stands on their own -- a join
+    never carries them -- so the verdict reads those, whatever the channel.
+    """
+    caplog.set_level(logging.WARNING)
+    sps = _encrypted_h264_sps()
+    packets = [
+        FakePacket(channel=VtmChannel.STREAM, body=rtp_packet(sps, payload_type=96))
+        for _ in range(4)
+    ]
+    vtm(packets, silent_after=False)
+    session = CloudSession(
+        object(),
+        "BB1234567",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+        media_key="WRONGKEY",  # noqa: S106 - the point of the test
+    )
+    sink = Sink()
+    thread, errors = run_in_thread(session, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert not thread.is_alive()
+    assert errors == []
+    assert any(
+        "does not look like this camera's" in record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    )
+
+
 def test_an_encrypted_hevc_rtp_join_is_decrypted_on_the_cached_sets(
     vtm, fake_ffmpeg
 ) -> None:
