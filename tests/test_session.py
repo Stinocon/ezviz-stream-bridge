@@ -3214,3 +3214,102 @@ def test_a_fallback_payload_type_never_names_the_audio_on_hevc(fake_ffmpeg) -> N
     assert found is not None
     assert found[0] == HEVC
     assert found[1] != 104, "the audio payload type must never become the video's"
+
+
+def test_a_mid_gop_ps_join_opens_on_the_handshake_stream_head(fake_ffmpeg) -> None:
+    """The CPD5 failure: a PS stream that never repeats its parameter sets in-band.
+
+    The prefix carries only slices, so the decision used to hand FFmpeg a stream it
+    could never open. The head the VTM handshake carried is the join's parameter
+    sets, wrapped in a pack of the camera's own framing.
+    """
+    from ezviz_stream_bridge import streamhead  # noqa: PLC0415 - local to the case
+
+    pack = bytes.fromhex("000001ba2100010001c33367")
+    slices = b"\x00\x00\x01\x41\x9a\x22\x33\x44"
+    pes = b"\x00\x00\x01\xe0\x00\x0b\x80\x00\x00" + slices
+    prefix = tuple(pack + pes for _ in range(8))
+
+    session = CloudSession(
+        object(),
+        "BK2099082",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+    )
+    head = streamhead.parameter_sets(
+        b"\x00\x00\x00\x01\x67\x42\x00\x1e\x95\xa8\xc0\x4b\x20"
+        b"\x00\x00\x00\x01\x68\xee\x31\x12"
+    )
+    assert head is not None
+    session._head_sets = head  # noqa: SLF001 - the seam this test exists to pin
+
+    plan = session._decide_mpeg_ps(prefix)  # noqa: SLF001
+
+    assert plan.transport == "MPEG_PS"
+    assert plan.container_prelude.startswith(pack + b"\x00\x00\x01\xe0")
+    assert plan.container_prelude.endswith(
+        b"\x00\x00\x00\x01\x67\x42\x00\x1e\x95\xa8\xc0\x4b\x20"
+        b"\x00\x00\x00\x01\x68\xee\x31\x12"
+    )
+
+
+def test_a_mid_gop_ps_join_without_a_head_gets_no_prelude(fake_ffmpeg) -> None:
+    pack = bytes.fromhex("000001ba2100010001c33367")
+    slices = b"\x00\x00\x01\x41\x9a\x22\x33\x44"
+    pes = b"\x00\x00\x01\xe0\x00\x0b\x80\x00\x00" + slices
+    prefix = tuple(pack + pes for _ in range(8))
+
+    session = CloudSession(
+        object(),
+        "BK2099082",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+    )
+
+    plan = session._decide_mpeg_ps(prefix)  # noqa: SLF001
+
+    assert plan.container_prelude == b""
+
+
+def test_the_head_is_read_from_the_handshake(fake_ffmpeg, caplog) -> None:
+    """Whatever the handshake carried, the session says so -- the head is diagnostic ground."""
+
+    import base64  # noqa: PLC0415 - local to the case
+
+    from ezviz_stream_bridge import streamhead  # noqa: PLC0415 - local to the case
+
+    class Info:
+        streamhead = base64.b64encode(
+            b"\x00\x00\x00\x01\x67\x42\x00\x1e\x95\xa8\xc0\x4b\x20"
+            b"\x00\x00\x00\x01\x68\xee\x31\x12"
+        ).decode("ascii")
+
+    class Stream:
+        stream_info = Info()
+
+    class Bare:
+        pass
+
+    session = CloudSession(
+        object(),
+        "BK2099082",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+    )
+
+    head = session._read_head(Stream())  # noqa: SLF001
+    assert head is not None and head.codec == "h264"
+    assert session._head_sets is head  # noqa: SLF001
+
+    assert session._read_head(Bare()) is None  # noqa: SLF001
+
+    class NotBase64Info:
+        streamhead = "definitely not base64!"
+
+    class NotBase64Stream:
+        stream_info = NotBase64Info()
+
+    with caplog.at_level(logging.WARNING, logger="ezviz_stream_bridge.session"):
+        assert session._read_head(NotBase64Stream()) is None  # noqa: SLF001
+    assert any("cannot read" in message for message in caplog.messages)
+    del streamhead

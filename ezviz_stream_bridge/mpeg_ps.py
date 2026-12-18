@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .hevc import sets_problem, unit_problem
+from .rtp import H264, HEVC
 
 _START = b"\x00\x00\x01"
 _PACK = 0xBA
@@ -28,6 +29,12 @@ _MAX_PARAMETER_SETS_BYTES = 1024 * 1024
 _PES_PACKET_LENGTH_MAX = 0xFFFF
 _HEVC_TYPES = {32: "vps", 33: "sps", 34: "pps"}
 
+# A pack header a session whose prefix carried none can still open a prelude with: the
+# same shape the parser reads off a camera's stream (SCR zeroed, the mux rate a real
+# encoder once sent). The camera's own header is preferred wherever the prefix showed
+# one; this is the fallback, not the choice.
+DEFAULT_PACK_HEADER = bytes.fromhex("000001ba2100010001c33367")
+
 
 @dataclass(frozen=True)
 class ParameterSets:
@@ -36,9 +43,14 @@ class ParameterSets:
     vps: tuple[bytes, ...]
     sps: tuple[bytes, ...]
     pps: tuple[bytes, ...]
+    # H.264 carries no VPS: what "complete" means is the codec's own. The inspector only
+    # ever extracts HEVC sets, so everything built the old way keeps the default.
+    codec: str = HEVC
 
     @property
     def complete(self) -> bool:
+        if self.codec == H264:
+            return bool(self.sps and self.pps)
         return bool(self.vps and self.sps and self.pps)
 
     def as_annex_b(self) -> bytes:
@@ -96,6 +108,16 @@ class ProgramStreamInspector:
     def rejection(self) -> str | None:
         """Why the first refused unit was refused, naming the field; None if none was."""
         return self._rejection
+
+    @property
+    def pack_header(self) -> bytes:
+        """The last pack header the stream showed; empty until one has been read."""
+        return self._pack_header
+
+    @property
+    def video_stream_id(self) -> int | None:
+        """The stream id the stream's video PES packets carry; None until one was read."""
+        return self._video_stream_id
 
     def feed(self, data: bytes) -> ParameterSets | None:
         self._pending.extend(data)

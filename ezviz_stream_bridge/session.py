@@ -37,11 +37,11 @@ from pyezvizapi.exceptions import PyEzvizError
 from pyezvizapi.streaming.cloud.bootstrap import open_cloud_stream
 from pyezvizapi.streaming.cloud.protocol import VtmChannel, rtp_payload
 
-from . import parameter_cache
+from . import parameter_cache, streamhead
 from .decrypt import NalBodyDecryptor, PsVideoDecryptor, decrypt_ps
 from .hevc import unit_problem
+from .mpeg_ps import DEFAULT_PACK_HEADER, ProgramStreamInspector
 from .mpeg_ps import ParameterSets as PsParameterSets
-from .mpeg_ps import ProgramStreamInspector
 from .mpeg_ps import make_prelude as make_ps_prelude
 from .payload import (
     _MPEG_PS_DEMUXER,
@@ -80,6 +80,11 @@ _LOGGER = logging.getLogger(__name__)
 # Channels that carry video. `iter_packets(include_control=True)` also yields control
 # packets, and the caller has to filter them out exactly as the library does internally.
 _STREAM_CHANNELS = (VtmChannel.STREAM, VtmChannel.ENCRYPTED_STREAM)
+
+# The video stream id a prelude is written under when the prefix's PES packets never
+# named one: the first of the range MPEG-PS reserves for video, and what a camera almost
+# always sends.
+_DEFAULT_VIDEO_STREAM_ID = 0xE0
 
 
 class SessionConfigurationError(PyEzvizError):
@@ -291,6 +296,11 @@ class CloudSession:
         self._ffmpeg: subprocess.Popen[bytes] | None = None
         self._audio_pipe: _AudioPipe | None = None
         self._video_pipe: _VideoPipe | None = None
+        # The parameter sets the VTM handshake's stream head carried, read once per
+        # session after `start()`: a mid-GOP join's own opening when the stream never
+        # repeats its sets in-band. None until read, and None for a handshake that
+        # carried none.
+        self._head_sets: streamhead.HeadSets | None = None
         # Engaged when a session decides its payload is encrypted and a media key is
         # available: one decryptor per transport, applied ahead of everything else so
         # the parameter-set inspector and FFmpeg both see clear bytes.
@@ -368,6 +378,7 @@ class CloudSession:
         try:
             stream.start()
             self._record("opened")
+            self._read_head(stream)
 
             # The no-video budget is armed before the prefix is read, not after FFmpeg starts:
             # a camera that sends nothing at all has to be given up on while that read is in
@@ -912,6 +923,55 @@ class CloudSession:
             parameter_prelude=prelude,
         )
 
+    def _read_head(self, stream: Any) -> streamhead.HeadSets | None:
+        """Read the stream head the VTM handshake carried, and say what it was.
+
+        The head is the one out-of-band place a camera's parameter sets exist, and a
+        camera whose PS stream never repeats them in-band (a CPD5 doorphone, measured:
+        twenty-five seconds of packets, no readable set) cannot be served without it.
+        The outcomes each say so in the log, because the head is also the diagnostic
+        ground for exactly this failure.
+        """
+        info = getattr(stream, "stream_info", None)
+        text = getattr(info, "streamhead", None) if info is not None else None
+        data = streamhead.decode(text)
+        if data is None:
+            if text:
+                _LOGGER.warning(
+                    "[FFmpeg] %sthe VTM handshake carried a stream head the bridge cannot "
+                    "read (%d characters, not base64): a stream that never repeats its "
+                    "parameter sets in-band cannot be served without it",
+                    self._label(),
+                    len(text),
+                )
+            else:
+                # Most cameras repeat their parameter sets in-band and never need the
+                # head, so its absence is debug ground, not a line per session.
+                _LOGGER.debug(
+                    "[FFmpeg] %sthe VTM handshake carried no stream head", self._label()
+                )
+            self._head_sets = None
+            return None
+        sets = streamhead.parameter_sets(data)
+        if sets is None:
+            _LOGGER.warning(
+                "[FFmpeg] %sthe VTM handshake carried %d bytes of stream head with no "
+                "complete readable parameter sets in it (first bytes: %s)",
+                self._label(),
+                len(data),
+                data[:24].hex(" "),
+            )
+        else:
+            _LOGGER.info(
+                "[FFmpeg] %sthe VTM handshake carried the stream head: %s parameter "
+                "sets, %d bytes a mid-GOP join can open on",
+                self._label(),
+                sets.codec,
+                len(data),
+            )
+        self._head_sets = sets
+        return sets
+
     def _decide_mpeg_ps(self, packets: tuple[bytes, ...]) -> _PayloadPlan:
         inspector = ProgramStreamInspector()
         current = None
@@ -956,6 +1016,36 @@ class CloudSession:
                 _LOGGER.info(
                     "[FFmpeg] %sMPEG-PS joined mid-GOP; prepending cached HEVC "
                     "VPS/SPS/PPS from an earlier session",
+                    self._label(),
+                )
+                return _PayloadPlan(
+                    "MPEG_PS",
+                    _MPEG_PS_DEMUXER,
+                    None,
+                    None,
+                    packets,
+                    container_prelude=prelude,
+                )
+        if self._head_sets is not None:
+            # The camera never repeats its parameter sets in-band, so neither the prefix
+            # nor the cache has any: the handshake's head is the join's only opening.
+            # The framing comes from the camera's own prefix where it showed any -- the
+            # pack a PES of these sets is written into has to be one the demuxer reads.
+            sets = PsParameterSets(
+                inspector.video_stream_id
+                if inspector.video_stream_id is not None
+                else _DEFAULT_VIDEO_STREAM_ID,
+                inspector.pack_header or DEFAULT_PACK_HEADER,
+                self._head_sets.vps,
+                self._head_sets.sps,
+                self._head_sets.pps,
+                codec=self._head_sets.codec,
+            )
+            prelude = make_ps_prelude(sets)
+            if prelude:
+                _LOGGER.info(
+                    "[FFmpeg] %sMPEG-PS joined mid-GOP with no parameter sets of its "
+                    "own; opening on the ones the VTM handshake carried",
                     self._label(),
                 )
                 return _PayloadPlan(

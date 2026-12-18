@@ -5,7 +5,13 @@ import subprocess
 
 import pytest
 
-from ezviz_stream_bridge.mpeg_ps import ProgramStreamInspector, _next_system_start, make_prelude
+from ezviz_stream_bridge.mpeg_ps import (
+    DEFAULT_PACK_HEADER,
+    ParameterSets,
+    ProgramStreamInspector,
+    _next_system_start,
+    make_prelude,
+)
 
 PACK = bytes.fromhex("000001ba2100010001c33367")
 # Real parameter sets, out of libx265 for a 160x90 picture: the inspector keeps only units that
@@ -288,3 +294,181 @@ def test_the_next_system_start_ends_a_packet_at_private_stream_too() -> None:
     after = b"\x00\x00\x01\xbd\x00\x05\x80\x00\x00"
 
     assert _next_system_start(head + payload + after, len(head)) == len(head) + len(payload)
+
+
+def test_an_h264_set_is_complete_without_a_vps() -> None:
+    """The VTM stream head carries H.264 SPS/PPS with no VPS; completeness is per codec."""
+
+    h264 = ParameterSets(
+        0xE0, PACK, (), (b"\x67\x42\x00\x1e\x95\xa8\xc0\x4b\x20",), (b"\x68\xee\x31\x12",),
+        codec="h264",
+    )
+    hevc = ParameterSets(0xE0, PACK, (VPS,), (SPS,), (PPS,))
+
+    assert h264.complete
+    assert hevc.complete
+    assert not ParameterSets(0xE0, PACK, (), (SPS,), (PPS,)).complete
+
+
+def test_an_h264_prelude_wraps_the_sets_in_a_pack() -> None:
+    sets = ParameterSets(
+        0xE0, PACK, (), (b"\x67\x42\x00\x1e\x95\xa8\xc0\x4b\x20",), (b"\x68\xee\x31\x12",),
+        codec="h264",
+    )
+
+    prelude = make_prelude(sets)
+
+    assert prelude.startswith(PACK + b"\x00\x00\x01\xe0")
+    assert prelude.endswith(
+        b"\x00\x00\x00\x01\x67\x42\x00\x1e\x95\xa8\xc0\x4b\x20"
+        b"\x00\x00\x00\x01\x68\xee\x31\x12"
+    )
+
+
+def test_the_inspector_exposes_its_framing_for_a_head_prelude() -> None:
+    """A prelude built from the handshake's head needs the stream's own pack and stream id."""
+
+    inspector = ProgramStreamInspector()
+    inspector.feed(_source())
+
+    assert inspector.pack_header == PACK
+    assert inspector.video_stream_id == 0xE0
+
+
+def test_the_default_pack_header_reads_as_a_pack() -> None:
+    """A join whose prefix holds no pack header still gets one: the parser accepts the default."""
+
+    inspector = ProgramStreamInspector()
+    inspector.feed(DEFAULT_PACK_HEADER)
+
+    assert inspector.pack_header == DEFAULT_PACK_HEADER
+
+
+def test_ffmpeg_decodes_a_real_h264_program_stream_after_prelude_injection() -> None:
+    """The CPD5 shape: an H.264 program stream that never repeats its sets in-band.
+
+    The handshake's head is the join's only opening there, so the prelude has to carry
+    a stream FFmpeg can open on its own -- no camera, no cache, just the sets and the
+    framing this module writes around them.
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if ffmpeg is None or ffprobe is None:
+        pytest.skip("ffmpeg and ffprobe are needed for the program-stream integration check")
+    generated = subprocess.run(  # noqa: S603 - executable is resolved from PATH; argv is fixed
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=5",
+            "-frames:v",
+            "30",
+            "-c:v",
+            "libx264",
+            "-x264-params",
+            "log-level=error:keyint=25",
+            "-f",
+            "mpeg",
+            "pipe:1",
+        ],
+        capture_output=True,
+        check=False,  # noqa: S603 - executable is resolved from PATH; argv is fixed
+    )
+    if generated.returncode:
+        pytest.skip("this ffmpeg build cannot generate a synthetic H.264 program stream")
+
+    # The sets the handshake would have carried: the ones the stream opened with.
+    import base64  # noqa: PLC0415 - one local import the module under test owns the twin of
+
+    from ezviz_stream_bridge import streamhead  # noqa: PLC0415 - paired with the one above
+
+    elementary = subprocess.run(  # noqa: S603 - executable is resolved from PATH; argv is fixed
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-map",
+            "0:v:0",
+            "-c:v",
+            "copy",
+            "-f",
+            "h264",
+            "pipe:1",
+        ],
+        input=generated.stdout,
+        capture_output=True,
+        check=False,  # noqa: S603 - executable is resolved from PATH; argv is fixed
+    )
+    assert elementary.returncode == 0, elementary.stderr.decode(errors="replace")
+    head = streamhead.read(base64.b64encode(elementary.stdout).decode("ascii"))
+    assert head is not None and head.complete and head.codec == "h264"
+
+    joined = subprocess.run(  # noqa: S603 - executable is resolved from PATH; argv is fixed
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-map",
+            "0",
+            "-c:v",
+            "copy",
+            "-bsf:v",
+            "filter_units=remove_types=7|8",
+            "-f",
+            "mpeg",
+            "pipe:1",
+        ],
+        input=generated.stdout,
+        capture_output=True,
+        check=False,  # noqa: S603 - executable is resolved from PATH; argv is fixed
+    )
+    if joined.returncode:
+        pytest.skip("this ffmpeg build cannot strip H.264 parameter sets from MPEG-PS")
+    join_inspector = ProgramStreamInspector()
+    join_inspector.feed(joined.stdout)
+    assert join_inspector.flush() is None, "the mid-GOP fixture still carries parameter sets"
+
+    sets = ParameterSets(
+        join_inspector.video_stream_id or 0xE0,
+        join_inspector.pack_header or DEFAULT_PACK_HEADER,
+        head.vps,
+        head.sps,
+        head.pps,
+        codec=head.codec,
+    )
+    payload = make_prelude(sets) + joined.stdout
+
+    decoded = subprocess.run(  # noqa: S603 - executable is resolved from PATH; argv is fixed
+        [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-f", "null", "-"],
+        input=payload,
+        capture_output=True,
+        check=False,  # noqa: S603 - executable is resolved from PATH; argv is fixed
+    )
+    probed = subprocess.run(  # noqa: S603 - executable is resolved from PATH; argv is fixed
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_name,width,height",
+            "-of",
+            "default=nw=1",
+            "pipe:0",
+        ],
+        input=payload,
+        capture_output=True,
+        check=False,  # noqa: S603 - executable is resolved from PATH; argv is fixed
+    )
+    assert decoded.returncode == 0, decoded.stderr.decode(errors="replace")
+    assert probed.returncode == 0, probed.stderr.decode(errors="replace")
+    assert b"codec_name=h264" in probed.stdout

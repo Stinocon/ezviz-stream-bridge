@@ -74,10 +74,12 @@ camera starting to send — costs **0.8–4.8 s**, typically about one. FFmpeg t
 **≈5.2 s** to identify the stream, so the consumer sees its first byte **6–10 s after the
 request**. Keyframes arrive every 4 s, so a recording starts mid-scene by construction.
 
-A camera whose keyframes are further apart than the CP4's 4 s does not get its first byte that
-fast: FFmpeg identifies the stream at the first keyframe it sees, and a join with no cached
-parameter sets is probed for up to **25 s** before FFmpeg gives up. A stream that carries no
-keyframe at all within that window fails after it, with the session's log saying so.
+A camera whose keyframes are further apart than the CP4's 4 s does not get its first byte
+that fast: FFmpeg identifies the stream at the first keyframe it sees, and a join with no
+parameter sets of its own is probed for up to **25 s** before FFmpeg gives up. A stream that
+carries no keyframe at all within that window fails after it, with the session's log saying
+so — unless the VTM handshake carried the camera's stream head, which a mid-GOP join opens
+on directly (see below).
 
 The full account — the Frigate configuration, and a worked Home Assistant example that gates the
 stream on the camera's own motion sensor — is in the
@@ -147,6 +149,17 @@ This project is the part that has to keep working for weeks unattended:
   bridge cannot reconstruct sets it has never seen. The cache keeps each camera's last complete
   sets and has no expiry; a camera that changes its encoder parameters may therefore need
   a fresh session that supplies the new complete set before later joins use it.
+- **The VTM handshake's stream head is a mid-GOP join's parameter sets.** The StreamInfoRsp
+  the cloud answers the session's start with carries a `streamhead` field: the codec header
+  (H.264 SPS/PPS, HEVC VPS/SPS/PPS) the camera's stream opened with, out of band. A camera
+  that never repeats its parameter sets in-band — measured on a CPD5 doorphone: twenty-five
+  seconds of MPEG-PS packets without one readable set, FFmpeg dying with `dimensions not
+  set` while the stream itself was healthy — cannot be served from the payload at all, and
+  the head is the only other place the sets exist. The bridge decodes it (the cloud sends
+  base64), validates it to the same bar as everything else it hands a decoder, and opens a
+  mid-GOP MPEG-PS join on it: the sets wrapped in a pack of the camera's own framing, before
+  the camera's first packet. A handshake that carries no head, or one that does not read, is
+  logged — the head is the diagnostic ground for exactly this failure.
 - **FFmpeg's probe of a container input waits out a keyframe interval.** FFmpeg's own probe
   of an `mpeg` or `mpegts` input gives up once it has read about five MiB without the stream
   parameters -- a mid-GOP join of a camera whose keyframe interval is longer than that then
