@@ -226,8 +226,19 @@ class LanSession:
                 self._pump(stream, output)
                 return
             except _LanUnavailableError as err:
-                # A refusal before anything was served: the next candidate, when
-                # there is one, is the kit's own device serial.
+                # A refusal before anything was served: name it, with the source's
+                # own account of its transports, because where a LAN attempt died
+                # is the whole diagnosis -- the cloud said no, or the camera did,
+                # or nothing answered at all. The next candidate, when there is
+                # one, is the kit's own device serial.
+                _LOGGER.info(
+                    "[LAN]  conn=%s the LAN attempt under serial %r ended without "
+                    "serving (%s)",
+                    self._connection_id,
+                    cas_serial or self._serial,
+                    err.cause,
+                )
+                self._log_transport(source)
                 failure = err
                 continue
         if failure is None:  # pragma: no cover - the loop always sets it before ending
@@ -263,6 +274,31 @@ class LanSession:
             raise
         finally:
             self._close_stream_quietly()
+
+    def _log_transport(self, source: Any) -> None:
+        """The source's own account of its transport attempts, for the log.
+
+        `pyezvizapi`'s automatic stream counts what it tried and how each try
+        ended; the exception alone says the last error, this says the journey.
+        """
+        result = getattr(source, "capture_result", None)
+        if not isinstance(result, dict):
+            return
+        keys = (
+            "status",
+            "source_kind",
+            "transport_attempts",
+            "transports_opened",
+            "error_type",
+            "stop_reason",
+            "packets_yielded",
+        )
+        account = {key: result[key] for key in keys if key in result}
+        _LOGGER.info(
+            "[LAN]  conn=%s the transport's own account: %s",
+            self._connection_id,
+            account,
+        )
 
     def _cas_candidates(self) -> list[str | None]:
         """The serials the cloud CAS may know this camera by.

@@ -295,6 +295,10 @@ def test_a_kit_serial_refused_by_the_cloud_cas_is_retried_with_its_own_serials(
 
     assert calls == [None, "BK2099082"]
     assert sink.chunks == [b"frame"]
+    # Each refusal names itself before the next serial is tried, with the
+    # source's own account of its transports.
+    assert "ended without serving" in caplog.text
+    assert "the transport's own account" in caplog.text
 
 
 def test_when_every_kit_serial_is_refused_the_cloud_session_serves() -> None:
