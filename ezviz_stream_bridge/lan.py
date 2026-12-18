@@ -25,6 +25,7 @@ from typing import Any, BinaryIO
 from pyezvizapi.exceptions import PyEzvizError
 from pyezvizapi.streaming.capture import AutoClipSource
 from pyezvizapi.streaming.live import LiveMpegtsStream
+from pyezvizapi.streaming.local.transport import get_local_sdk_stream_credentials_from_client
 from pyezvizapi.streaming.selection import AutoMediaStream
 
 from .session import DEFAULT_FIRST_VIDEO_TIMEOUT, CloudSession, SessionMetrics
@@ -54,6 +55,7 @@ def _open_live_stream(  # noqa: PLR0913 - each value is one the tests inject sep
     client: Any,
     serial: str,
     *,
+    cas_serial: str | None = None,
     ffmpeg_path: str,
     startup_timeout: float,
     close_timeout: float,
@@ -64,8 +66,27 @@ def _open_live_stream(  # noqa: PLR0913 - each value is one the tests inject sep
     because it would hand the consumer the same mid-GOP join this path exists to
     avoid, silently -- the bridge's cloud session is the fallback here, and its
     serving keeps every diagnostic line the cloud path has always logged.
+
+    `cas_serial` names the device to the cloud CAS when the streaming serial is not
+    the one the CAS knows it by: a doorbell kit streams under the pair's hyphenated
+    serial, while the CAS hands a device's credentials to the device's own one.
+    None asks the transport to do what it has always done.
     """
-    options = AutoClipSource(mode="auto", allow_cloud_fallback=False, timeout=startup_timeout)
+    options: AutoClipSource
+    if cas_serial is None:
+        options = AutoClipSource(mode="auto", allow_cloud_fallback=False, timeout=startup_timeout)
+    else:
+        options = AutoClipSource(
+            mode="auto",
+            allow_cloud_fallback=False,
+            timeout=startup_timeout,
+            credentials=get_local_sdk_stream_credentials_from_client(
+                client,
+                serial,
+                cas_serial=cas_serial,
+                fetch_media_key=False,
+            ),
+        )
     source = AutoMediaStream(client, serial, options)
     stream = LiveMpegtsStream(
         source,
@@ -168,26 +189,53 @@ class LanSession:
             self._refresh_packet_count()
 
     def _run_lan(self, output: BinaryIO) -> None:
-        """Pump the camera's own MPEG-TS to the shared output."""
-        try:
-            stream, source = self._open_live(
-                self._client,
-                self._serial,
-                ffmpeg_path=self._ffmpeg_path,
-                startup_timeout=self._budget(),
-                close_timeout=self._close_timeout,
-            )
-        except Exception as err:
-            raise _LanUnavailableError(err) from err
-        self._source = source
-        with self._lock:
-            if self._abort_reason is not None:
-                # Aborted while the handshake ran: the consumer is gone, and there
-                # is nothing left to serve on any transport.
-                self._stream = None
-                stream.close()
+        """Pump the camera's own MPEG-TS to the shared output, trying its serials."""
+        candidates = self._cas_candidates()
+        failure: _LanUnavailableError | None = None
+        for index, cas_serial in enumerate(candidates):
+            if index:
+                _LOGGER.info(
+                    "[LAN]  conn=%s the camera's LAN stream was refused under the "
+                    "serial it streams by; retrying with the kit's own device "
+                    "serial %r",
+                    self._connection_id,
+                    cas_serial,
+                )
+            try:
+                stream, source = self._open_live(
+                    self._client,
+                    self._serial,
+                    cas_serial=cas_serial,
+                    ffmpeg_path=self._ffmpeg_path,
+                    startup_timeout=self._budget(),
+                    close_timeout=self._close_timeout,
+                )
+            except Exception as err:
+                failure = _LanUnavailableError(err)
+                continue
+            self._source = source
+            with self._lock:
+                if self._abort_reason is not None:
+                    # Aborted while the handshake ran: the consumer is gone, and
+                    # there is nothing left to serve on any transport.
+                    self._stream = None
+                    stream.close()
+                    return
+                self._stream = stream
+            try:
+                self._pump(stream, output)
                 return
-            self._stream = stream
+            except _LanUnavailableError as err:
+                # A refusal before anything was served: the next candidate, when
+                # there is one, is the kit's own device serial.
+                failure = err
+                continue
+        if failure is None:  # pragma: no cover - the loop always sets it before ending
+            failure = _LanUnavailableError(PyEzvizError("no LAN serial was tried"))
+        raise failure
+
+    def _pump(self, stream: Any, output: BinaryIO) -> None:
+        """Read the camera's stream to the shared output until it ends or aborts."""
         served = False
         try:
             while True:
@@ -205,15 +253,32 @@ class LanSession:
                 output.write(chunk)
                 self._own_metrics.bytes_out += len(chunk)
         except (PyEzvizError, OSError) as err:
-            # Nothing served yet means the failure was in establishing: the deadline,
-            # the handshake, the camera refusing the session. Something already
-            # served means the camera ended a working stream, and that ending is
-            # the hub's to classify, not a reason to silently start a cloud one.
+            # Nothing served yet means the failure was in establishing: the
+            # deadline, the handshake, the camera or its cloud refusing the
+            # session. Something already served means the camera ended a working
+            # stream, and that ending is the hub's to classify, not a reason to
+            # silently start a cloud one.
             if not served:
                 raise _LanUnavailableError(err) from err
             raise
         finally:
             self._close_stream_quietly()
+
+    def _cas_candidates(self) -> list[str | None]:
+        """The serials the cloud CAS may know this camera by.
+
+        A doorbell kit pairs camera and chime under one hyphenated serial, and
+        the account API names the pair that way -- but the CAS platform hands a
+        device's stream credentials to the device's own serial, and nothing in
+        the metadata says which half of the pair is the camera. The streaming
+        serial goes first, so a camera with one serial is tried exactly as it
+        always was; the halves follow, each tried only when the serial before
+        it was refused before anything was served.
+        """
+        if "-" not in self._serial:
+            return [None]
+        left, _, right = self._serial.partition("-")
+        return [None, left, right]
 
     def _budget(self) -> float:
         """A positive, finite startup deadline for the LAN transport."""
