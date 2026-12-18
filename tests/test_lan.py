@@ -339,3 +339,161 @@ def test_a_camera_with_one_serial_is_tried_once() -> None:
     session.run(_Sink())
 
     assert calls == [None]
+
+
+class _FakeCommandStream:
+    """Stands in for the generated command-port media stream."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _command_port_factory(copier, calls: list) -> object:
+    """A CAS path that never serves, so the command-port phase always runs."""
+
+    def cas_factory(client, serial, *, cas_serial=None, **kwargs):  # noqa: ANN001, ANN003
+        return _FakeLiveStream(
+            chunks=[],
+            then=EzvizApiError("CAS get-encryption response is missing Session"),
+        ), SimpleNamespace(capture_result={"packets_yielded": 0})
+
+    def open_command_port(client, serial, *, media_key, timeout):  # noqa: ANN001, ANN003
+        calls.append(media_key)
+        return _FakeCommandStream()
+
+    def make_session(media_key: str | None) -> LanSession:
+        return LanSession(
+            client=object(),
+            serial="BK2099082-BK2096757",
+            cloud=_FakeCloud(),  # type: ignore[arg-type]
+            media_key=media_key,
+            ffmpeg_path="ffmpeg",
+            first_video_timeout=25.0,
+            connection_id=1,
+            on_event=lambda event, elapsed: None,
+            open_live=cas_factory,
+            open_command_port=open_command_port,
+            copy_to_output=copier,
+        )
+
+    return make_session
+
+
+def test_a_refused_camera_with_a_stored_key_is_tried_on_the_command_port() -> None:
+    """The CAS dialect is the app's first LAN choice, not its only one: a camera
+    that opens the CAS transport and never speaks is tried on the port-8000
+    HCNetSDK preview, with the stored verification code as its password."""
+    calls: list[str | None] = []
+    copied: list[object] = []
+
+    def copier(stream, output, **kwargs):  # noqa: ANN001, ANN003
+        copied.append((stream, output))
+        output.write(b"command-port-bytes")
+
+    factory = _command_port_factory(copier, calls)
+    session = factory(media_key="CODE1234")
+    sink = _Sink()
+
+    session.run(sink)
+
+    assert calls == ["CODE1234"]
+    # The remux writes through the session's counting wrapper, which forwards
+    # to the hub's output and keeps the session's own accounting.
+    assert copied
+    assert sink.chunks == [b"command-port-bytes"]
+    # The copy's first write is the camera's stream starting to flow.
+    assert session.metrics.bytes_out == len(b"command-port-bytes")
+    assert session.abort_reason is None
+
+
+def test_without_a_stored_key_the_command_port_is_not_tried() -> None:
+    calls: list[str | None] = []
+    cloud = _FakeCloud()
+
+    def copier(stream, output, **kwargs):  # noqa: ANN001, ANN003
+        raise AssertionError("the command port must not run without a key")
+
+    factory = _command_port_factory(copier, calls)
+    session = factory(media_key=None)
+    session._cloud = cloud  # noqa: SLF001 - the fallback this run must take
+
+    session.run(_Sink())
+
+    assert calls == []
+    assert cloud.ran.is_set()
+
+
+def test_a_command_port_failure_falls_back_to_the_cloud_session() -> None:
+    cloud = _FakeCloud()
+
+    def copier(stream, output, **kwargs):  # noqa: ANN001, ANN003
+        raise EzvizApiError("HCNetSDK login was refused")
+
+    factory = _command_port_factory(copier, [])
+    session = factory(media_key="CODE1234")
+    session._cloud = cloud  # noqa: SLF001 - the fallback this run must take
+
+    session.run(_Sink())
+
+    assert cloud.ran.is_set()
+
+
+def test_a_successful_cas_lan_stream_never_reaches_the_command_port() -> None:
+    cas_calls: list[str | None] = []
+
+    def cas_factory(client, serial, *, cas_serial=None, **kwargs):  # noqa: ANN001, ANN003
+        cas_calls.append(cas_serial)
+        return _FakeLiveStream(chunks=[b"cas-bytes"]), SimpleNamespace(
+            capture_result={"packets_yielded": 1}
+        )
+
+    def open_command_port(client, serial, *, media_key, timeout):  # noqa: ANN001, ANN003
+        raise AssertionError("the command port must not run when the CAS stream serves")
+
+    session = LanSession(
+        client=object(),
+        serial="BK2099082-BK2096757",
+        cloud=_FakeCloud(),  # type: ignore[arg-type]
+        media_key="CODE1234",
+        ffmpeg_path="ffmpeg",
+        first_video_timeout=25.0,
+        connection_id=1,
+        on_event=lambda event, elapsed: None,
+        open_live=cas_factory,
+        open_command_port=open_command_port,
+        copy_to_output=lambda *a, **k: None,
+    )
+    sink = _Sink()
+    session.run(sink)
+
+    assert cas_calls == [None]
+    assert sink.chunks == [b"cas-bytes"]
+
+
+def test_abort_ends_a_command_port_stream_and_closes_it() -> None:
+    calls: list[str | None] = []
+    copy_started = threading.Event()
+
+    def copier(stream, output, **kwargs):  # noqa: ANN001, ANN003
+        copy_started.set()
+        deadline = time.monotonic() + 2
+        while not stream.closed and time.monotonic() < deadline:
+            time.sleep(0.005)
+
+    factory = _command_port_factory(copier, calls)
+    session = factory(media_key="CODE1234")
+    finished = threading.Event()
+
+    def _run() -> None:
+        session.run(_Sink())
+        finished.set()
+
+    runner = threading.Thread(target=_run, daemon=True)
+    runner.start()
+    assert copy_started.wait(2)
+    session.abort("client gone")
+    assert finished.wait(2)
+    assert session.abort_reason == "client gone"

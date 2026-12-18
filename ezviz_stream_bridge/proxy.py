@@ -198,6 +198,10 @@ class ProxyServer(ThreadingHTTPServer):
                 first_video_timeout=self.first_video_timeout,
                 connection_id=conn_id,
                 on_event=self._on_session_event,
+                # The camera's verification code: the command-port login's
+                # password, present only where `decrypt_encrypted_video` fetched
+                # and kept one.
+                media_key=self.media_key,
             )
         else:
             session = cloud

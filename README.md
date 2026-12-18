@@ -187,10 +187,14 @@ This project is the part that has to keep working for weeks unattended:
   uses there and remuxed like any other. The cloud session remains the fallback, served
   the moment the LAN stream cannot be established, with a line that says why — the
   camera being off the network, or its LAN stream speaking the ECDH transport, which
-  the live layer the bridge serves does not carry. A camera with Video Encryption on
-  keeps the cloud stream, which is where the bridge can decrypt it. The on-demand rule
-  is unchanged: no consumer, no stream — and a battery camera is woken by a LAN stream
-  exactly as it is by a cloud one.
+  the live layer the bridge serves does not carry. A camera with a stored verification
+  code gets one more attempt before that fallback: the port-8000 HCNetSDK preview —
+  the app's other LAN dialect, logged in with that code and running the app-observed
+  live-view plan, whose last step asks the camera for an I-frame. Every attempt names
+  itself in the log, so where a LAN path died is never a guess. A camera with Video
+  Encryption on keeps the cloud stream, which is where the bridge can decrypt it. The
+  on-demand rule is unchanged: no consumer, no stream — and a battery camera is woken
+  by a LAN stream exactly as it is by a cloud one.
 - **Audio is depacketized too, when the camera sends it.** A camera that puts its video on RTP
   puts its sound there as well, under a second payload type: RFC 3640 MPEG4-GENERIC in `AAC-hbr`
   mode. It is the same problem twice. The payload carries no ADTS header, so one is rebuilt from

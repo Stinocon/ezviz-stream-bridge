@@ -315,7 +315,7 @@ wheels = [
 
 [[package]]
 name = "ezviz-stream-bridge"
-version = "0.4.2"
+version = "0.5.0"
 source = { editable = "." }
 dependencies = [
     { name = "paho-mqtt" },

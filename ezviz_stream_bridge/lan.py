@@ -25,6 +25,12 @@ from typing import Any, BinaryIO
 from pyezvizapi.exceptions import PyEzvizError
 from pyezvizapi.streaming.capture import AutoClipSource
 from pyezvizapi.streaming.live import LiveMpegtsStream
+from pyezvizapi.streaming.local.hcnetsdk.protocol_types.endpoints import HcNetSdkLanEndpoint
+from pyezvizapi.streaming.local.session import (
+    copy_local_stream_to_mpegts,
+    hcnetsdk_command_port_native_lan_live_view_plan,
+    open_hcnetsdk_command_port_generated_multi_socket_stream,
+)
 from pyezvizapi.streaming.local.transport import get_local_sdk_stream_credentials_from_client
 from pyezvizapi.streaming.selection import AutoMediaStream
 
@@ -97,6 +103,76 @@ def _open_live_stream(  # noqa: PLR0913 - each value is one the tests inject sep
     return stream, source
 
 
+def _command_port_endpoint_from_client(client: Any, serial: str) -> HcNetSdkLanEndpoint:
+    """The camera's LAN endpoint, from the metadata the account already holds.
+
+    The same lookup `pyezvizapi`'s own capture path runs: the pagelist entry's
+    CONNECTION mapping, with the command port the camera declares or 8000.
+    """
+    devices = client.get_device_infos(serial)
+    device = None
+    if isinstance(devices, dict):
+        if isinstance(devices.get("CONNECTION"), dict):
+            device = devices
+        else:
+            for value in devices.values():
+                if isinstance(value, dict) and isinstance(value.get("CONNECTION"), dict):
+                    device = value
+                    break
+    if not isinstance(device, dict):
+        raise PyEzvizError(f"Could not find CONNECTION metadata for {serial}")
+    return HcNetSdkLanEndpoint.from_connection(serial, device.get("CONNECTION"))
+
+
+def _open_command_port_stream(
+    client: Any,
+    serial: str,
+    *,
+    media_key: str,
+    timeout: float,
+) -> Any:
+    """Open the camera's port-8000 HCNetSDK preview stream, the app's other way in.
+
+    The CAS dialect is the app's first choice, and this is the other one: the
+    Hikvision command port, logged in with the camera's verification code --
+    the same code the bridge already keeps as the camera's media key -- running
+    the app-observed live-view plan, whose last step asks the camera for an
+    I-frame. A camera that answers here is served from its own network, and a
+    camera that does not is no worse off than the fallback it reaches next.
+    """
+    endpoint = _command_port_endpoint_from_client(client, serial)
+    return open_hcnetsdk_command_port_generated_multi_socket_stream(
+        endpoint,
+        hcnetsdk_command_port_native_lan_live_view_plan(),
+        password=media_key,
+        timeout=timeout,
+    )
+
+
+class _CountingOutput:
+    """The hub's output, with the session's own accounting kept honest.
+
+    The command-port remux is `pyezvizapi`'s, and it owns the packet pump: what
+    the session still owns is the moment the first byte reaches the consumer
+    and how many bytes left through it.
+    """
+
+    def __init__(self, session: LanSession, output: BinaryIO) -> None:
+        self._session = session
+        self._output = output
+        self.started = False
+
+    def write(self, chunk: bytes) -> int:
+        if not self.started:
+            self.started = True
+            self._session._record_first_video()
+        self._session._own_metrics.bytes_out += len(chunk)
+        return self._output.write(chunk)
+
+    def flush(self) -> None:
+        return self._output.flush()
+
+
 class LanSession:
     """A cancellable camera-LAN -> MPEG-TS session, with the cloud session as fallback.
 
@@ -115,7 +191,10 @@ class LanSession:
         first_video_timeout: float = DEFAULT_FIRST_VIDEO_TIMEOUT,
         connection_id: int | None = None,
         on_event: Callable[[str, float], None] | None = None,
+        media_key: str | None = None,
         open_live: Callable[..., tuple[Any, Any]] | None = None,
+        open_command_port: Callable[..., Any] | None = None,
+        copy_to_output: Callable[..., None] | None = None,
         close_timeout: float = 15.0,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -126,7 +205,13 @@ class LanSession:
         self._first_video_timeout = first_video_timeout
         self._connection_id = connection_id
         self._on_event = on_event
+        # The camera's verification code, which the command-port login answers
+        # with. None skips that attempt: without it there is nothing to log in
+        # with, and the cloud session is the honest next step.
+        self._media_key = media_key
         self._open_live = open_live or _open_live_stream
+        self._open_command_port = open_command_port or _open_command_port_stream
+        self._copy_to_output = copy_to_output or copy_local_stream_to_mpegts
         self._close_timeout = close_timeout
         self._now = monotonic
         self._started = monotonic()
@@ -243,7 +328,45 @@ class LanSession:
                 continue
         if failure is None:  # pragma: no cover - the loop always sets it before ending
             failure = _LanUnavailableError(PyEzvizError("no LAN serial was tried"))
+        if self._media_key is None:
+            raise failure
+        try:
+            self._run_command_port(output)
+            return
+        except _LanUnavailableError as err:
+            _LOGGER.info(
+                "[LAN]  conn=%s the command-port attempt ended without serving (%s)",
+                self._connection_id,
+                err.cause,
+            )
+            failure = err
         raise failure
+
+    def _run_command_port(self, output: BinaryIO) -> None:
+        """Serve the camera's port-8000 HCNetSDK preview to the shared output."""
+        stream = self._open_command_port(
+            self._client,
+            self._serial,
+            media_key=self._media_key,
+            timeout=self._budget(),
+        )
+        with self._lock:
+            if self._abort_reason is not None:
+                stream.close()
+                return
+            self._stream = stream
+        counting = _CountingOutput(self, output)
+        try:
+            # Unbounded on purpose: this is a live session, and the bounds the
+            # capture path offers are the clip's. It ends when the camera ends
+            # the stream, or when abort closes it.
+            self._copy_to_output(stream, counting, ffmpeg_path=self._ffmpeg_path)
+        except (PyEzvizError, OSError) as err:
+            if not counting.started:
+                raise _LanUnavailableError(err) from err
+            raise
+        finally:
+            self._close_stream_quietly()
 
     def _pump(self, stream: Any, output: BinaryIO) -> None:
         """Read the camera's stream to the shared output until it ends or aborts."""
