@@ -74,6 +74,11 @@ camera starting to send — costs **0.8–4.8 s**, typically about one. FFmpeg t
 **≈5.2 s** to identify the stream, so the consumer sees its first byte **6–10 s after the
 request**. Keyframes arrive every 4 s, so a recording starts mid-scene by construction.
 
+A camera whose keyframes are further apart than the CP4's 4 s does not get its first byte that
+fast: FFmpeg identifies the stream at the first keyframe it sees, and a join with no cached
+parameter sets is probed for up to **25 s** before FFmpeg gives up. A stream that carries no
+keyframe at all within that window fails after it, with the session's log saying so.
+
 The full account — the Frigate configuration, and a worked Home Assistant example that gates the
 stream on the camera's own motion sensor — is in the
 [add-on README](https://github.com/Stinocon/addons/tree/master/ezviz-stream-bridge).
@@ -142,6 +147,15 @@ This project is the part that has to keep working for weeks unattended:
   bridge cannot reconstruct sets it has never seen. The cache keeps each camera's last complete
   sets and has no expiry; a camera that changes its encoder parameters may therefore need
   a fresh session that supplies the new complete set before later joins use it.
+- **FFmpeg's probe of a container input waits out a keyframe interval.** FFmpeg's own probe
+  of an `mpeg` or `mpegts` input gives up once it has read about five MiB without the stream
+  parameters -- a mid-GOP join of a camera whose keyframe interval is longer than that then
+  dies as a remux failure (`dimensions not set`, nothing served) while the stream itself is
+  healthy. The probe window is stretched to 25 s and 64 MiB, under the thirty seconds go2rtc
+  gives a source that has produced nothing: a join that catches its keyframe within the window
+  is served from it, and one that never carries its parameters fails after the window with a
+  log that says so. A stream whose parameters arrive early still probes early -- the window is
+  a bound, not a delay.
 - **Audio is depacketized too, when the camera sends it.** A camera that puts its video on RTP
   puts its sound there as well, under a second payload type: RFC 3640 MPEG4-GENERIC in `AAC-hbr`
   mode. It is the same problem twice. The payload carries no ADTS header, so one is rebuilt from

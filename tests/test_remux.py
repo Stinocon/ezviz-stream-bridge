@@ -20,9 +20,40 @@ def test_mpeg_ps_keeps_its_own_timestamps() -> None:
 
     assert argv == [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
-        "-f", "mpeg", "-i", "pipe:0",
+        "-f", "mpeg", "-analyzeduration", "25000000", "-probesize", "67108864", "-i", "pipe:0",
         "-c", "copy", "-f", "mpegts", "pipe:1",
     ]  # fmt: skip
+
+
+def test_a_container_stream_is_probed_for_a_keyframe() -> None:
+    """FFmpeg's own probe gives up on a mid-GOP join long before the camera's next keyframe.
+
+    A session that joins a stream already in flight holds its parameter sets until the
+    next keyframe, and FFmpeg's default probe -- about five seconds -- turns that into a
+    remux failure with nothing served (measured on a doorphone: four sessions, no
+    keyframe within eight seconds, `FFmpeg exited with status 234`). The probe window is
+    stretched to hold one keyframe interval, and the byte cap with it: analyzeduration
+    is the binding limit on a slow stream and probesize on a fast one.
+    """
+
+    for demuxer in ("mpeg", "mpegts"):
+        argv = remux_argv(
+            "ffmpeg", _PayloadPlan(demuxer.upper(), demuxer, None, None, ()), log_level="error"
+        )
+
+        assert argv[argv.index("-analyzeduration") + 1] == "25000000", demuxer
+        assert argv[argv.index("-probesize") + 1] == str(64 * 1024 * 1024), demuxer
+        assert argv.index("-probesize") < argv.index("pipe:0"), demuxer
+
+
+def test_an_elementary_stream_gets_no_probe_window() -> None:
+    """The wallclock inputs open on parameter sets the bridge hands them, not on FFmpeg's probe."""
+
+    for demuxer in ("h264", "hevc"):
+        argv = remux_argv("ffmpeg", _plan(demuxer), log_level="error")
+
+        assert "-analyzeduration" not in argv, demuxer
+        assert "-probesize" not in argv, demuxer
 
 
 def test_an_elementary_stream_is_stamped_with_the_wallclock() -> None:

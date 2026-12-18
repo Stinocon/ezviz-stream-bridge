@@ -17,6 +17,21 @@ from .payload import _AAC_DEMUXER, _MPEG_PS_DEMUXER, _MPEG_TS_DEMUXER, _PayloadP
 # head with a run of near-identical timestamps the muxer can refuse.
 _TIMELINE_CARRYING_DEMUXERS = (_MPEG_PS_DEMUXER, _MPEG_TS_DEMUXER)
 
+# How long FFmpeg may keep probing a container input for the stream parameters it opens
+# with, and how many bytes that probe may read. FFmpeg's own defaults -- about five
+# seconds and five MiB -- are shorter than a keyframe interval, and a session that joins
+# a stream already in flight holds its parameter sets until the camera's next keyframe:
+# the probe then gives up, the remux fails (`FFmpeg exited with status 234`, nothing
+# served), and the session dies with the stream it was reading still healthy. The window
+# here is one generous keyframe interval of a camera whose GOP is longer than the
+# default (measured: a doorphone whose stream carried no keyframe within eight seconds,
+# over four sessions). The first byte to the consumer is delayed by up to this much on a
+# mid-GOP join, and a stream that never carries its parameters fails after this window
+# instead of after five seconds. It stays under the thirty seconds go2rtc gives a source
+# that has produced nothing, so a go2rtc-driven consumer is still served in time.
+_PROBE_DURATION_US = 25_000_000
+_PROBE_SIZE = 64 * 1024 * 1024
+
 
 def remux_argv(
     ffmpeg_path: str,
@@ -46,7 +61,13 @@ def remux_argv(
     argv = [ffmpeg_path, "-hide_banner", "-loglevel", log_level]
     if plan.demuxer not in _TIMELINE_CARRYING_DEMUXERS:
         argv += ["-use_wallclock_as_timestamps", "1"]
-    argv += ["-f", plan.demuxer, "-i", "pipe:0"]
+    argv += ["-f", plan.demuxer]
+    if plan.demuxer in _TIMELINE_CARRYING_DEMUXERS:
+        # A per-input option, so it belongs before `-i`: the probe reads the same pipe
+        # the session feeds, and a window that spans a keyframe is what turns a mid-GOP
+        # join into a served stream instead of a remux failure.
+        argv += ["-analyzeduration", str(_PROBE_DURATION_US), "-probesize", str(_PROBE_SIZE)]
+    argv += ["-i", "pipe:0"]
     if audio_fd is not None:
         # The audio is the one input that keeps the clock it is given, so it is the
         # one input whose clock has to be its own: the demuxer paces an ADTS stream
