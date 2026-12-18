@@ -156,10 +156,16 @@ This project is the part that has to keep working for weeks unattended:
   seconds of MPEG-PS packets without one readable set, FFmpeg dying with `dimensions not
   set` while the stream itself was healthy — cannot be served from the payload at all, and
   the head is the only other place the sets exist. The bridge decodes it (the cloud sends
-  base64), validates it to the same bar as everything else it hands a decoder, and opens a
-  mid-GOP MPEG-PS join on it: the sets wrapped in a pack of the camera's own framing, before
-  the camera's first packet. A handshake that carries no head, or one that does not read, is
-  logged — the head is the diagnostic ground for exactly this failure.
+  base64) and validates it to the same bar as everything else it hands a decoder — a bar that
+  does more work than it sounds here, because some heads are not Annex-B at all: the one
+  measured on that same doorphone is a structure that starts with the IMKH magic, declares
+  no offsets, and carries the sets embedded at a position nothing in it names, so the units
+  inside it are scanned for — a byte that reads as an H.264 SPS header naming a real profile,
+  followed by one that reads as a PPS, is where they start. Either way the bridge opens a
+  mid-GOP MPEG-PS join on the head: the sets wrapped in a pack of the camera's own framing,
+  before the camera's first packet. A handshake that carries no head, or one that does not
+  read, is logged with the head's own bytes — the head is the diagnostic ground for exactly
+  this failure.
 - **FFmpeg's probe of a container input waits out a keyframe interval.** FFmpeg's own probe
   of an `mpeg` or `mpegts` input gives up once it has read about five MiB without the stream
   parameters -- a mid-GOP join of a camera whose keyframe interval is longer than that then
