@@ -175,6 +175,22 @@ This project is the part that has to keep working for weeks unattended:
   is served from it, and one that never carries its parameters fails after the window with a
   log that says so. A stream whose parameters arrive early still probes early -- the window is
   a bound, not a delay.
+- **A camera on the bridge's own network can be served from its own LAN stream.** The
+  cloud session joins a stream the camera is already sending, and a camera that never
+  repeats its parameter sets in-band — measured on a CPD5 doorphone: twenty-five
+  seconds of packets without one readable set, and a stream head that turned out to be
+  a forty-byte Hikvision structure with no sets in it either — serves a mid-GOP join
+  nothing at all, whatever the probe waits for. The camera's own SDK stream, requested
+  from the camera itself, is the other way in: it starts with a keyframe, because there
+  was nothing before it. Per camera, `prefer_lan: true` trades the cloud relay for that
+  stream, opened on the camera's LAN address with the same local SDK the EZVIZ app
+  uses there and remuxed like any other. The cloud session remains the fallback, served
+  the moment the LAN stream cannot be established, with a line that says why — the
+  camera being off the network, or its LAN stream speaking the ECDH transport, which
+  the live layer the bridge serves does not carry. A camera with Video Encryption on
+  keeps the cloud stream, which is where the bridge can decrypt it. The on-demand rule
+  is unchanged: no consumer, no stream — and a battery camera is woken by a LAN stream
+  exactly as it is by a cloud one.
 - **Audio is depacketized too, when the camera sends it.** A camera that puts its video on RTP
   puts its sound there as well, under a second payload type: RFC 3640 MPEG4-GENERIC in `AAC-hbr`
   mode. It is the same problem twice. The payload carries no ADTS header, so one is rebuilt from
@@ -277,12 +293,21 @@ ezviz-stream-bridge --options ./options.json --token-file ./ezviz_token.json
   "username": "your@email.example",
   "password": "your-account-password",
   "region": "apiieu.ezvizlife.com",
-  "cameras": [{ "serial": "BB1234567", "port": 8558, "verification_code": "ABCDEF" }],
+  "cameras": [
+    { "serial": "BB1234567", "port": 8558, "verification_code": "ABCDEF" },
+    { "serial": "CC7654321", "port": 8559, "prefer_lan": true }
+  ],
   "log_level": "info",
   "log_ffmpeg_stderr": false,
   "audio_window": 2
 }
 ```
+
+The second camera in the example carries the one per-camera switch besides the port:
+`prefer_lan` (off by default) serves that camera from its own LAN stream first, with the
+cloud stream as the fallback — for a camera that never repeats its parameter sets
+in-band, which no cloud join can serve. The `verification_code` stays per camera too,
+for the cameras with Video Encryption on.
 
 Keys a two-factor or encrypted-camera setup adds are left out above too: `mfa_code` (the
 verification code EZVIZ emails when a fresh login asks for one), `decrypt_encrypted_video`

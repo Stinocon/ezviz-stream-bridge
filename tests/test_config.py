@@ -440,3 +440,25 @@ def test_a_multi_level_discovery_prefix_is_accepted() -> None:
         _options(mqtt_host="127.0.0.1", mqtt_discovery_prefix="home/assistant")
     )
     assert config.mqtt_discovery_prefix == "home/assistant"
+
+
+def test_a_camera_can_prefer_its_lan_stream() -> None:
+    config = BridgeConfig.from_options(
+        _options(cameras=[{"serial": "BB1234567", "prefer_lan": True}])
+    )
+
+    assert config.cameras[0].prefer_lan is True
+
+
+def test_a_camera_lan_preference_defaults_to_off() -> None:
+    """Off by default: the cloud stream is the path every camera has always served.
+
+    A null (the add-on UI writing an optional field left empty) and the string
+    forms of false must all keep the cloud path, or an untouched option would
+    silently change what a camera serves from.
+    """
+    for value in (None, False, "false", "0"):
+        config = BridgeConfig.from_options(
+            _options(cameras=[{"serial": "BB1234567", "prefer_lan": value}])
+        )
+        assert config.cameras[0].prefer_lan is False, value

@@ -500,3 +500,34 @@ def test_a_fatal_login_stops_the_pass_instead_of_one_login_per_camera() -> None:
     assert RejectingTokens.calls == 1
     assert supervisor._fatal
     assert supervisor._stopping
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_the_lan_preference_reaches_the_proxy_command(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    """`prefer_lan` is per camera, and the flag follows the camera it belongs to."""
+    captured: dict[str, list[str]] = {}
+
+    def fake_popen(command: list[str]) -> _FakeProcess:
+        captured["command"] = command
+        return _FakeProcess()
+
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", fake_popen)
+    options: dict[str, object] = {
+        "username": "user@example.com",
+        "password": "secret",
+        "region": "apiieu.ezvizlife.com",
+        "cameras": [
+            {"serial": "BB1234567", "port": 8558, "prefer_lan": enabled},
+            {"serial": "CC7654321", "port": 8559},
+        ],
+        "log_level": "info",
+    }
+    supervisor = Supervisor(BridgeConfig.from_options(options), _FakeTokens())  # type: ignore[arg-type]
+    supervisor._start(supervisor._proxies[0])
+
+    command = captured["command"]
+    assert ("--prefer-lan" in command) is enabled
+    # The other camera's flag is decided by its own entry, never by its neighbour.
+    assert command.count("--prefer-lan") <= 1

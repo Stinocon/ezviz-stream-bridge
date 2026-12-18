@@ -11,9 +11,15 @@ from collections.abc import Callable
 from pyezvizapi.exceptions import DeviceException, PyEzvizError
 from pyezvizapi.streaming.cloud.protocol import VtmStreamEOF
 
+from .lan import LanSession
 from .session import CloudSession, SessionConfigurationError
 
 _LOGGER = logging.getLogger(__name__)
+
+# Either session a hub can be handed: the cloud one, or the LAN one that owns a
+# cloud session of its own as its fallback. The hub runs whichever it gets the
+# same way; the alias exists so the annotations say so.
+HubSession = CloudSession | LanSession
 _REPLAY_BYTES = 512 * 1024
 _SUBSCRIBER_BYTES = 1024 * 1024
 
@@ -27,7 +33,7 @@ _SUBSCRIBE_WAIT_WARN = 60.0
 class Subscription:
     """One bounded reader of a shared remuxed stream."""
 
-    def __init__(self, session: CloudSession, initial: bytes = b"") -> None:
+    def __init__(self, session: HubSession, initial: bytes = b"") -> None:
         self.session = session
         self.bytes_out = 0
         self.reason: str | None = None
@@ -104,10 +110,10 @@ class StreamHub:
     def __init__(  # noqa: PLR0913 - each callback marks one lifecycle boundary
         self,
         *,
-        make_session: Callable[[int], CloudSession],
-        before_start: Callable[[CloudSession], None],
-        on_track: Callable[[CloudSession], None],
-        on_untrack: Callable[[CloudSession], None],
+        make_session: Callable[[int], HubSession],
+        before_start: Callable[[HubSession], None],
+        on_track: Callable[[HubSession], None],
+        on_untrack: Callable[[HubSession], None],
         on_camera_timeout: Callable[[int, Exception], str],
         on_cloud_error: Callable[[int, PyEzvizError], str],
         on_permanent_error: Callable[[int, PyEzvizError], str],
@@ -126,7 +132,7 @@ class StreamHub:
         self._condition = threading.Condition()
         self._subscribers: set[Subscription] = set()
         self._replay = bytearray()
-        self._session: CloudSession | None = None
+        self._session: HubSession | None = None
         self._producer: threading.Thread | None = None
 
     def subscribe(self, connection_id: int) -> Subscription:
@@ -223,7 +229,7 @@ class StreamHub:
             if not self._subscribers and self._session is not None:
                 self._session.abort("client gone")
 
-    def _run(self, connection_id: int, session: CloudSession) -> None:
+    def _run(self, connection_id: int, session: HubSession) -> None:
         timer: threading.Timer | None = None
         reason = "stream ended"
         try:
@@ -284,4 +290,4 @@ class StreamHub:
             )
 
 
-__all__ = ["StreamHub", "Subscription"]
+__all__ = ["HubSession", "StreamHub", "Subscription"]

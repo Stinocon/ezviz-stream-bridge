@@ -20,6 +20,7 @@ from pyezvizapi.exceptions import EzvizAuthTokenExpired, PyEzvizError
 
 from ezviz_stream_bridge import __version__
 from ezviz_stream_bridge import proxy as proxy_module
+from ezviz_stream_bridge.lan import LanSession
 from ezviz_stream_bridge.proxy import PEER_POLL_INTERVAL, ProxyServer, _parse_args, watch_peer
 from ezviz_stream_bridge.session import CloudSession, SessionMetrics
 from ezviz_stream_bridge.token import SESSION_REJECTED_EXIT
@@ -778,3 +779,56 @@ def test_the_stop_path_arms_the_drain_gate_itself(
 
     assert not thread.is_alive()
     assert server.draining, "the stop path must arm the drain gate itself"
+
+
+def test_a_lan_preferred_camera_gets_a_lan_session_wrapping_the_cloud_one() -> None:
+    """`prefer_lan` swaps which session the hub opens, not how the hub runs it.
+
+    The LAN session owns a cloud session of its own -- the fallback it serves when
+    the camera's LAN stream is unreachable -- so the hub never learns the
+    difference: one session object either way.
+    """
+    server = ProxyServer(
+        ("127.0.0.1", 0),
+        client=object(),
+        serial="BB1234567",
+        path="/BB1234567.ts",
+        ffmpeg_path="ffmpeg",
+        prefer_lan=True,
+    )
+    try:
+        session = server._make_session(1)
+        assert isinstance(session, LanSession)
+        assert session._serial == "BB1234567"
+        assert session._cloud._serial == "BB1234567"
+    finally:
+        server.server_close()
+
+
+def test_a_camera_without_the_lan_preference_gets_the_cloud_session(
+    server: ProxyServer,
+) -> None:
+    session = server._make_session(1)
+    assert type(session) is CloudSession
+
+
+def _proxy_args(tmp_path: Path) -> list[str]:
+    """The minimum command line `_parse_args` accepts, in the shape `main` builds it."""
+    return [
+        "--serial",
+        "BB1234567",
+        "--port",
+        "8558",
+        "--token-file",
+        str(tmp_path / "ezviz_token.json"),
+        "--region",
+        "apiieu.ezvizlife.com",
+    ]
+
+
+def test_the_lan_preference_is_a_command_line_flag(tmp_path: Path) -> None:
+    args = _parse_args(_proxy_args(tmp_path) + ["--prefer-lan"])
+    assert args.prefer_lan is True
+
+    args = _parse_args(_proxy_args(tmp_path))
+    assert args.prefer_lan is False

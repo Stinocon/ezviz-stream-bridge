@@ -99,6 +99,12 @@ class CameraConfig:
     # 16 bytes, while the cloud's copy of the key can be stale -- so when this is
     # set it is used as the media key and the cloud is never asked for one.
     verification_code: str = ""
+    # Serve this camera from its own LAN stream first, when the camera is on the
+    # same network as the bridge. The camera's SDK stream opens with a keyframe,
+    # which a cloud join of a camera that never repeats its parameter sets in-band
+    # can wait for indefinitely; the cloud stream remains the fallback, served when
+    # the LAN one cannot be established.
+    prefer_lan: bool = False
 
     @property
     def path(self) -> str:
@@ -394,7 +400,17 @@ class BridgeConfig:
         # upper-casing it here would silently turn a correct code into a wrong one.
         verification_code = str(entry.get("verification_code") or "").strip()
 
-        return CameraConfig(serial=serial, port=port, verification_code=verification_code)
+        # Off unless asked for: the cloud stream is the path every camera has always
+        # served, and `_as_bool` reads the add-on UI's null for an untouched optional
+        # field as false, not as a mistake.
+        prefer_lan = BridgeConfig._as_bool(entry.get("prefer_lan"))
+
+        return CameraConfig(
+            serial=serial,
+            port=port,
+            verification_code=verification_code,
+            prefer_lan=prefer_lan,
+        )
 
 
 def load_options(path: Path) -> dict[str, Any]:

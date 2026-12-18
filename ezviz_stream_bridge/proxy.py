@@ -48,6 +48,7 @@ from pyezvizapi.exceptions import PyEzvizError
 
 from . import __version__
 from .hub import StreamHub, Subscription
+from .lan import LanSession
 from .log import configure_logging, level_for
 from .session import DEFAULT_AUDIO_WINDOW, DEFAULT_FIRST_VIDEO_TIMEOUT, CloudSession
 from .token import (
@@ -128,6 +129,7 @@ class ProxyServer(ThreadingHTTPServer):
         ffmpeg_stderr: bool = False,
         audio_window: float = DEFAULT_AUDIO_WINDOW,
         media_key: str | None = None,
+        prefer_lan: bool = False,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -140,6 +142,7 @@ class ProxyServer(ThreadingHTTPServer):
         self.ffmpeg_stderr = ffmpeg_stderr
         self.audio_window = audio_window
         self.media_key = media_key
+        self.prefer_lan = prefer_lan
         self._now = monotonic
         self._sleep = sleep
         self._started_at = monotonic()
@@ -151,7 +154,7 @@ class ProxyServer(ThreadingHTTPServer):
         self._ids = itertools.count(1)
         self._active = 0
         self._active_lock = threading.Lock()
-        self._sessions: set[CloudSession] = set()
+        self._sessions: set[CloudSession | LanSession] = set()
         self._restart_requested = False
         self._draining = False
         super().__init__(address, _ProxyHandler)
@@ -167,11 +170,11 @@ class ProxyServer(ThreadingHTTPServer):
             max_duration=max_stream_duration,
         )
 
-    def _make_session(self, conn_id: int) -> CloudSession:
+    def _make_session(self, conn_id: int) -> CloudSession | LanSession:
         with self._active_lock:
             self._sessions_opened += 1
             self._last_connection_id = conn_id
-        session = CloudSession(
+        cloud = CloudSession(
             self.client,
             self.serial,
             ffmpeg_path=self.ffmpeg_path,
@@ -182,6 +185,22 @@ class ProxyServer(ThreadingHTTPServer):
             on_event=self._on_session_event,
             media_key=self.media_key,
         )
+        # A `prefer_lan` camera's session is the LAN one, owning the cloud session as
+        # its fallback: the hub runs whichever it is handed the same way, and a camera
+        # whose LAN stream cannot be established is served exactly as it always was.
+        session: CloudSession | LanSession
+        if self.prefer_lan:
+            session = LanSession(
+                self.client,
+                self.serial,
+                cloud,
+                ffmpeg_path=self.ffmpeg_path,
+                first_video_timeout=self.first_video_timeout,
+                connection_id=conn_id,
+                on_event=self._on_session_event,
+            )
+        else:
+            session = cloud
         if self.draining:
             # The drain began while this consumer was still arriving -- past the
             # 503, or parked in the hub's wait on a session the drain was about to
@@ -250,12 +269,12 @@ class ProxyServer(ThreadingHTTPServer):
             self._active -= 1
             return self._active
 
-    def track(self, session: CloudSession) -> None:
+    def track(self, session: CloudSession | LanSession) -> None:
         """Remember a session in flight, so a restart can end it cleanly."""
         with self._active_lock:
             self._sessions.add(session)
 
-    def untrack(self, session: CloudSession) -> None:
+    def untrack(self, session: CloudSession | LanSession) -> None:
         """Forget a session that has finished."""
         with self._active_lock:
             self._sessions.discard(session)
@@ -804,6 +823,14 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=None,
         help="JSON file of per-camera media keys, for serving a camera with Video Encryption on",
     )
+    parser.add_argument(
+        "--prefer-lan",
+        action="store_true",
+        help=(
+            "serve this camera from its own LAN stream first, with the cloud stream "
+            "as the fallback"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -882,6 +909,7 @@ def main(argv: list[str] | None = None) -> int:
             audio_window=args.audio_window,
             ffmpeg_stderr=args.log_ffmpeg_stderr,
             media_key=media_key,
+            prefer_lan=args.prefer_lan,
         )
     except OSError as err:
         _LOGGER.error("Could not bind proxy to %s:%d: %s", args.host, args.port, err)
@@ -894,6 +922,11 @@ def main(argv: list[str] | None = None) -> int:
         args.port,
         path,
     )
+    if args.prefer_lan:
+        _LOGGER.info(
+            "This camera is served from its own LAN stream first, with the cloud "
+            "stream as the fallback."
+        )
     # Said once at start-up because a restart is the one moment the cache is empty: a join
     # that starts mid-GOP before any session has opened the stream has no parameter sets to
     # be handed, and its consumer sees nothing until the next keyframe-bearing session.

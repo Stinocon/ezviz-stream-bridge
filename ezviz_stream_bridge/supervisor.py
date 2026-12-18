@@ -162,10 +162,13 @@ class Supervisor:
         )
         for proxy in self._proxies:
             _LOGGER.info(
-                "  %s -> port %d, path %s",
+                "  %s -> port %d, path %s%s",
                 proxy.camera.serial,
                 proxy.camera.port,
                 proxy.camera.path,
+                ", its own LAN stream first, the cloud as fallback"
+                if proxy.camera.prefer_lan
+                else "",
             )
 
         # Said once, at start-up, because it is the mistake that costs the user a
@@ -432,6 +435,10 @@ class Supervisor:
             # Handed as a file rather than a value so the key stays out of the process
             # table, the same rule the token follows.
             command += ["--media-key-file", str(self._media_keys.path)]
+        if camera.prefer_lan:
+            # A per-camera choice: the flag follows the camera whose entry asked for
+            # it, and a camera without it never sees the flag.
+            command += ["--prefer-lan"]
         return command
 
     def _telemetry_command(self) -> list[str]:
