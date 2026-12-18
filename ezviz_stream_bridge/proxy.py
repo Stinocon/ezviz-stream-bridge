@@ -41,7 +41,7 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from pyezvizapi.client import EzvizClient
 from pyezvizapi.exceptions import PyEzvizError
@@ -549,6 +549,19 @@ def _on_cloud_error(server: ProxyServer, conn_id: int, err: PyEzvizError) -> str
     return "session expired"
 
 
+def _kit_serials(serial: str) -> frozenset[str]:
+    """The serials this camera may be known by: its own, and a doorbell kit's halves.
+
+    The account names a kit as one hyphenated pair, and its camera and chime answer
+    the cloud by their own halves -- a reboot the pair acknowledges without the device
+    moving is the known failure this set exists for.
+    """
+    if "-" not in serial:
+        return frozenset({serial})
+    left, _, right = serial.partition("-")
+    return frozenset({serial, left, right})
+
+
 class _ProxyHandler(BaseHTTPRequestHandler):
     server_version = "ezviz-stream-bridge/1"
     protocol_version = "HTTP/1.1"
@@ -694,14 +707,22 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if path.rstrip("/") != "/reboot":
             self.send_error(404, "Not found")
             return
+        target = server.serial
+        requested = (parse_qs(urlparse(self.path).query).get("serial") or [None])[0]
+        if requested is not None and requested not in _kit_serials(server.serial):
+            self.send_error(404, "Not one of this camera's serials")
+            return
+        if requested is not None:
+            target = requested
         conn_id = server.next_id()
         _LOGGER.info(
-            "[HTTP] conn=%d reboot requested from=%s",
+            "[HTTP] conn=%d reboot requested for %s from=%s",
             conn_id,
+            target,
             self.client_address[0],
         )
         try:
-            acknowledged = bool(server.client.reboot_camera(server.serial))
+            acknowledged = bool(server.client.reboot_camera(target))
         except Exception as err:  # noqa: BLE001 - the reason is logged, not raised
             _LOGGER.error(
                 "[HTTP] conn=%d the camera did not accept the reboot request (%s)",

@@ -912,3 +912,62 @@ def test_a_post_anywhere_else_is_not_found(
     assert not thread.is_alive()
 
     assert response.status == 404
+
+
+def test_the_reboot_endpoint_can_target_one_of_the_kits_own_serials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A doorbell kit is named by the account as one hyphenated pair; the camera
+    and the chime answer the cloud by their own halves. A reboot for the pair
+    that the cloud acknowledges without moving the device is the known failure,
+    so the endpoint lets the caller ask for the camera's own serial."""
+    requested: list[str] = []
+
+    class RebootClient:
+        def reboot_camera(self, serial: str, **_kwargs: object) -> bool:
+            requested.append(serial)
+            return True
+
+    result, thread = _serve(monkeypatch, tmp_path)
+    server = result["server"]
+    server.serial = "BK2099082-BK2096757"
+    server.client = RebootClient()  # type: ignore[assignment]
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.request("POST", "/reboot?serial=BK2099082")
+        response = conn.getresponse()
+        response.read()
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+
+    assert response.status == 200
+    assert requested == ["BK2099082"]
+
+
+def test_the_reboot_endpoint_refuses_a_serial_this_camera_does_not_own(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    requested: list[str] = []
+
+    class RebootClient:
+        def reboot_camera(self, serial: str, **_kwargs: object) -> bool:
+            requested.append(serial)
+            return True
+
+    result, thread = _serve(monkeypatch, tmp_path)
+    server = result["server"]
+    server.client = RebootClient()  # type: ignore[assignment]
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.request("POST", "/reboot?serial=DD0000000")
+        response = conn.getresponse()
+        response.read()
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+
+    assert response.status == 404
+    assert requested == []
