@@ -688,6 +688,39 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 remaining,
             )
 
+    def do_POST(self) -> None:  # noqa: N802
+        server = cast(ProxyServer, self.server)
+        path = urlparse(self.path).path
+        if path.rstrip("/") != "/reboot":
+            self.send_error(404, "Not found")
+            return
+        conn_id = server.next_id()
+        _LOGGER.info(
+            "[HTTP] conn=%d reboot requested from=%s",
+            conn_id,
+            self.client_address[0],
+        )
+        try:
+            acknowledged = bool(server.client.reboot_camera(server.serial))
+        except Exception as err:  # noqa: BLE001 - the reason is logged, not raised
+            _LOGGER.error(
+                "[HTTP] conn=%d the camera did not accept the reboot request (%s)",
+                conn_id,
+                err,
+            )
+            self.send_error(502, "The camera did not accept the reboot request")
+            return
+        if not acknowledged:
+            _LOGGER.error("[HTTP] conn=%d the cloud did not acknowledge the reboot", conn_id)
+        body = json.dumps({"serial": server.serial, "reboot": acknowledged}).encode()
+        self.connection.settimeout(CLIENT_WRITE_TIMEOUT)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _send_status(self, server: ProxyServer) -> None:
         """A small JSON status on the same port as the stream, for whoever mapped it.
 

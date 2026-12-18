@@ -352,6 +352,13 @@ opened, consecutive failed wake-ups, cooldown seconds remaining, uptime) — han
 path: `--path /status` is refused at start-up. The stream port is unauthenticated, so map it
 only on a trusted network.
 
+The same port also answers `POST /reboot` with the one deliberate mutation on it: the
+cloud is asked to restart the camera, the answer says whether it acknowledged, and the
+request is logged like any other connection. It exists because a camera whose stream has
+gone dry may need exactly that restart — and because the bridge's own log is where the
+effect belongs, a minute later, when the camera's first LAN attempt meets it fresh. Same
+trust rule as the stream itself: the port is unauthenticated.
+
 ## Investigation tools
 
 The probes used to establish what this device does and does not expose. Run them against your

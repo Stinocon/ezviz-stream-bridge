@@ -832,3 +832,83 @@ def test_the_lan_preference_is_a_command_line_flag(tmp_path: Path) -> None:
 
     args = _parse_args(_proxy_args(tmp_path))
     assert args.prefer_lan is False
+
+
+def test_the_reboot_endpoint_asks_the_camera_to_restart(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """`POST /reboot` is the one deliberate mutation on the stream's own port.
+
+    The reboot a dry camera may need -- the cloud accepts the request, the
+    camera restarts, and the next LAN attempt meets it in the state where its
+    first command-port login has been observed to reach the encoder.
+    """
+    caplog.set_level(logging.INFO)
+    requested: list[str] = []
+
+    class RebootClient:
+        def reboot_camera(self, serial: str, **_kwargs: object) -> bool:
+            requested.append(serial)
+            return True
+
+    result, thread = _serve(monkeypatch, tmp_path)
+    server = result["server"]
+    server.client = RebootClient()  # type: ignore[assignment]
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.request("POST", "/reboot")
+        response = conn.getresponse()
+        body = response.read()
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+
+    assert response.status == 200
+    assert requested == ["BB1234567"]
+    assert json.loads(body)["reboot"] is True
+    assert "reboot requested" in caplog.text
+
+
+def test_a_camera_that_refuses_the_reboot_gets_a_502(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+
+    class RefusingClient:
+        def reboot_camera(self, serial: str, **_kwargs: object) -> bool:
+            raise PyEzvizError("the cloud refused the reboot request")
+
+    result, thread = _serve(monkeypatch, tmp_path)
+    server = result["server"]
+    server.client = RefusingClient()  # type: ignore[assignment]
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.request("POST", "/reboot")
+        response = conn.getresponse()
+        response.read()
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+
+    assert response.status == 502
+    assert "did not accept the reboot" in caplog.text
+
+
+def test_a_post_anywhere_else_is_not_found(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    result, thread = _serve(monkeypatch, tmp_path)
+    server = result["server"]
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.request("POST", "/status")
+        response = conn.getresponse()
+        response.read()
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+
+    assert response.status == 404
