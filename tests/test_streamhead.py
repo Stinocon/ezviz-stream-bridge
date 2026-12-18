@@ -101,3 +101,30 @@ def test_read_reports_what_the_handshake_carried() -> None:
     assert streamhead.read(None) is None
     assert streamhead.read("") is None
     assert streamhead.read("not base64 at all!") is None
+
+
+def test_sets_wrapped_in_a_hikvision_head_are_found() -> None:
+    """The shape the cloud actually sends: an IMKH structure with the units inside it.
+
+    Measured on a CPD5 doorphone: 40 base64-decoded bytes starting with the IMKH magic,
+    no Annex-B start code anywhere, and the units are embedded at an offset the
+    structure does not declare. The reader scans for where they start -- a byte that
+    names an H.264 SPS with a real profile, then the PPS after it.
+    """
+    info = bytes.fromhex("494d4b48") + bytes.fromhex(
+        "0101000002000001012001 10803e0000007d0000".replace(" ", "")
+    )
+    blob = info + H264_SPS + H264_PPS
+
+    sets = streamhead.parameter_sets(blob)
+
+    assert sets is not None
+    assert sets.codec == "h264"
+    assert sets.sps == (H264_SPS,)
+    assert sets.pps == (H264_PPS,)
+
+
+def test_an_embedded_scan_still_refuses_sets_that_do_not_read() -> None:
+    info = bytes.fromhex("494d4b48") + b"\x00" * 20
+
+    assert streamhead.parameter_sets(info + b"\x67\xff\x00\x1e\x95" + b"\x68\xee\x31\x12") is None

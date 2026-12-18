@@ -20,7 +20,7 @@ import binascii
 from dataclasses import dataclass
 
 from .hevc import sets_problem, unit_problem
-from .rtp import H264, HEVC, detect_codec
+from .rtp import _H264_PROFILES, H264, HEVC, detect_codec
 
 # H.264's parameter-set NAL types: the header byte's low five bits.
 _H264_SPS_TYPE = 7
@@ -96,6 +96,37 @@ def _nal_units(data: bytes) -> list[bytes]:
     return units
 
 
+def _embedded_sets(data: bytes) -> HeadSets | None:
+    """The units inside a Hikvision head structure, scanned for -- the only honest reader.
+
+    The head some clouds send (measured on a CPD5 doorphone) is not Annex-B: it is a
+    structure that starts with the IMKH magic, declares no offsets, and carries the
+    codec's parameter sets embedded at a position nothing in it names. A byte that
+    reads as an H.264 SPS header with a real profile, followed by one that reads as a
+    PPS, is where they start; the SPS runs to the PPS, and the PPS to the end of the
+    head -- the last thing the structure carries. The bar stays the decoder's: a
+    header that names no real profile is refused, not guessed from.
+    """
+    sps_at = -1
+    for position in range(len(data) - 1):
+        if (
+            data[position] & 0x80 == 0
+            and data[position] & 0x1F == _H264_SPS_TYPE
+            and data[position + 1] in _H264_PROFILES
+        ):
+            sps_at = position
+            break
+    if sps_at < 0:
+        return None
+    for position in range(sps_at + 1, len(data)):
+        if data[position] & 0x80 == 0 and data[position] & 0x1F == _H264_PPS_TYPE:
+            sps = data[sps_at:position].rstrip(b"\x00")
+            pps = data[position:].rstrip(b"\x00")
+            if len(sps) >= _MIN_NAL_BYTES and len(pps) >= _MIN_NAL_BYTES:
+                return HeadSets(H264, (), (sps,), (pps,))
+    return None
+
+
 def parameter_sets(data: bytes) -> HeadSets | None:
     """The complete, readable sets a decoded head carries, or None.
 
@@ -126,7 +157,7 @@ def parameter_sets(data: bytes) -> HeadSets | None:
         return HeadSets(H264, (), tuple(sps), tuple(pps))
     if vps and sps and pps and sets_problem(tuple(vps), tuple(sps), tuple(pps)) is None:
         return HeadSets(HEVC, tuple(vps), tuple(sps), tuple(pps))
-    return None
+    return _embedded_sets(data)
 
 
 def read(text: str | None) -> HeadSets | None:

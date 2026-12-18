@@ -956,10 +956,10 @@ class CloudSession:
         if sets is None:
             _LOGGER.warning(
                 "[FFmpeg] %sthe VTM handshake carried %d bytes of stream head with no "
-                "complete readable parameter sets in it (first bytes: %s)",
+                "complete readable parameter sets in it (head: %s)",
                 self._label(),
                 len(data),
-                data[:24].hex(" "),
+                data[:256].hex(" "),
             )
         else:
             _LOGGER.info(
