@@ -97,6 +97,15 @@ class SessionConfigurationError(PyEzvizError):
     """
 
 
+class CodecInitializationError(PyEzvizError):
+    """An RTP stream that sent media but never a readable parameter set to open it with.
+
+    FFmpeg has no demuxer that reads RTP out of a pipe: without a named codec the session
+    cannot produce a single byte. Ending it lets the consumer reconnect with a fresh VTM
+    session that may open on a keyframe, instead of holding a silent HTTP response open.
+    """
+
+
 # Per-read timeout on the VTM socket, matching the library's own default.
 VTM_SOCKET_TIMEOUT = 10.0
 
@@ -188,6 +197,15 @@ _FFMPEG_STDERR_JOIN_TIMEOUT = 2.0
 # It is bounded by the VTM framing itself: a 16-bit length, so under 64 KiB per packet.
 _PREFIX_PACKETS = 8
 
+# When an RTP prefix names no codec and neither the cache nor the handshake's head has
+# parameter sets to open on, the sets belong to the camera's next keyframe, not to the
+# start of this session. Read on for at most this long, and at most this many bytes,
+# watching for a parameter set before deciding the stream cannot be served. The window
+# stays under the no-video budget and go2rtc's 30 s source timeout; the byte bound is a
+# safety limit for a sender that streams without ever reaching the deadline.
+_PARAMETER_SET_WAIT = 10.0
+_PARAMETER_SET_WAIT_BYTES = 4 * 1024 * 1024
+
 # HEVC's NAL header is two bytes, H.264's one: the sizes the decrypt trial tries, in this
 # order, and the one whose reading the failure diagnostic reports.
 _HEVC_NAL_HEADER_BYTES = 2
@@ -227,6 +245,43 @@ def _prelude_is_complete(prelude: bytes, codec: str) -> bool:
     if codec == H264:
         return _H264_SPS in kinds and _H264_PPS in kinds
     return all(kind in kinds for kind in (32, 33, 34))
+
+
+def _has_rtp_payload(packets: tuple[bytes, ...]) -> bool:
+    """Whether any packet's RTP payload was successfully unwrapped.
+
+    The difference between an RTP stream with no readable parameter set and a payload
+    whose first byte merely carried RTP's version bits is a real unwrapped payload. The
+    former is a stream the bridge can name; the latter may be MPEG-PS starting mid-pack,
+    which FFmpeg's `mpeg` demuxer will read just fine.
+    """
+    for body in packets:
+        try:
+            if rtp_payload(body):
+                return True
+        except PyEzvizError:
+            continue
+    return False
+
+
+def _video_payload_type(packets: tuple[bytes, ...]) -> int | None:
+    """The RTP payload type that carried video in the prefix, if any."""
+    for body in packets:
+        candidate = _payload_type_of(body)
+        if candidate is None:
+            continue
+        try:
+            payload = rtp_payload(body)
+        except PyEzvizError:
+            continue
+        if payload and not carries_aac_hbr(payload):
+            return candidate
+    return None
+
+
+def _is_unreadable_rtp(plan: _PayloadPlan) -> bool:
+    """True when a plan leaves RTP on FFmpeg's MPEG demuxer, which cannot read it."""
+    return plan.transport == "RTP" and plan.demuxer == _MPEG_PS_DEMUXER and plan.codec is None
 
 
 @dataclass
@@ -656,13 +711,91 @@ class CloudSession:
             # is reported above, but there is no demuxer to choose: nobody is waiting for it,
             # and "the payload names no codec" would be a misleading way to say so.
             return _PayloadPlan("UNKNOWN", _MPEG_PS_DEMUXER, None, None, prefix), packets_iter
-        plan = self._decide(prefix)
+        # The warning about an unreadable RTP payload belongs to the final verdict, not
+        # to this first reading: a parameter set just past the prefix can still name the
+        # codec, and warning before looking for it would describe a demuxer never used.
+        plan = self._decide(prefix, warn=False)
+        if _is_unreadable_rtp(plan):
+            plan = self._wait_for_parameter_sets(plan, packets_iter)
         if plan.codec is not None:
             # Only for a payload the session depacketizes: an MPEG-PS session carries
             # whatever it carries, and making it wait for a second payload type would be a
             # latency bought for a question that path cannot have.
             plan = self._with_audio(plan, packets_iter)
         return plan, packets_iter
+
+    def _wait_for_parameter_sets(
+        self, plan: _PayloadPlan, packets_iter: Iterator[Any]
+    ) -> _PayloadPlan:
+        """Buffer RTP packets until a parameter set arrives, or end the session honestly.
+
+        The eight-packet prefix can land mid-GOP, when the camera's parameter sets belong
+        to a keyframe that has not arrived yet. Reading on from the same iterator keeps
+        every packet in order for the pump; a codec named by a later packet changes the
+        plan to an elementary stream before FFmpeg is started. If no set ever arrives and
+        nothing was cached or carried by the handshake, the stream is refused rather than
+        handed to a demuxer that cannot produce a byte from it.
+        """
+        packets = list(plan.packets)
+        buffered = sum(len(body) for body in packets)
+        deadline = self._now() + _PARAMETER_SET_WAIT
+        try:
+            while (
+                not self._cancel.is_set()
+                and not self._rtp_key_refused
+                and self._now() < deadline
+                and buffered < _PARAMETER_SET_WAIT_BYTES
+            ):
+                packet = next(packets_iter)
+                body = self._accept(packet)
+                if body is None:
+                    continue
+                if body:
+                    packets.append(body)
+                    buffered += len(body)
+                    # Only re-decide on a body that could name a codec: a parameter set
+                    # in clear bytes, or one whose clear header claims to be a set when
+                    # the stored key may make it read. Everything else just waits.
+                    if _codec_of(body) is not None or (
+                        self._media_key is not None
+                        and not self._rtp_key_refused
+                        and self._prefix_claims_parameter_sets((body,))
+                    ):
+                        candidate = self._decide(tuple(packets), warn=False)
+                        if not _is_unreadable_rtp(candidate):
+                            return candidate
+        except StopIteration:
+            pass
+        except Exception:
+            # The same rule as the prefix read: a shut-down socket is how abort() stops
+            # this, and only an abort makes that an outcome rather than an error.
+            if not self._cancel.is_set():
+                raise
+        if self._cancel.is_set():
+            return plan
+        all_packets = tuple(packets)
+        # A continuous RTP stream of unwrapped media that never carried a set, with no
+        # key refusal or encrypted-channel verdict to explain it, is the case that used
+        # to hang on FFmpeg's `mpeg` demuxer producing nothing. A short or undecodable
+        # prefix, or one with a specific diagnostic already logged, keeps the old
+        # warning-and-serve behaviour.
+        should_fail = (
+            len(all_packets) > _PREFIX_PACKETS
+            and _has_rtp_payload(all_packets)
+            and not self._saw_encrypted
+            and not self._rtp_key_refused
+        )
+        final = self._decide(all_packets, warn=not should_fail)
+        if should_fail and not self._rtp_key_refused and _is_unreadable_rtp(final):
+            raise CodecInitializationError(
+                f"{self._label()}the camera sent {len(all_packets)} RTP video packets "
+                "without a readable H.264 or HEVC parameter set, and no earlier session "
+                "or handshake supplied one; FFmpeg cannot open an RTP stream without "
+                "its parameter sets. Enable decrypt_encrypted_video with the camera's "
+                "verification_code if Video Encryption is on, or reconnect for a fresh "
+                "session that may open on a keyframe"
+            )
+        return final
 
     def _with_audio(self, plan: _PayloadPlan, packets_iter: Iterator[Any]) -> _PayloadPlan:
         """Read on until the camera's audio shows up, or the window closes.
@@ -760,7 +893,9 @@ class CloudSession:
             audio_channels=channels,
         )
 
-    def _decide(self, packets: tuple[bytes, ...]) -> _PayloadPlan:  # noqa: PLR0911, PLR0912 - one way out and one branch per payload shape
+    def _decide(  # noqa: PLR0911, PLR0912 - one way out and one branch per payload shape
+        self, packets: tuple[bytes, ...], *, warn: bool = True
+    ) -> _PayloadPlan:
         """Name the transport, and with it the demuxer FFmpeg will be started with.
 
         MPEG-PS keeps the demuxer it has always had. RTP is depacketized here, so FFmpeg is
@@ -770,15 +905,14 @@ class CloudSession:
         RTP with no parameter set in the leading packets is a join against a stream that is
         already in flight, which no longer sends one: this camera keeps one encoder timeline
         across sessions, and the parameter sets belong to the keyframe the stream opened with,
-        not to the session. The sets another session of the same camera opened with are
-        written ahead of such a join, so FFmpeg reads a stream from the first decodable frame
-        -- and the cache it needs is filled by the session that opened the stream, which by
-        definition has them. With nothing cached the join stays on the `mpeg` demuxer, which
-        is what the bridge did before this path existed: FFmpeg will produce nothing from it,
-        but the warning says so plainly, and a session is not refused over a payload the
-        bridge merely failed to recognise. The transport can be read wrong in one direction
-        -- a first byte carrying RTP's version bits is not rare -- and refusing to serve a
-        stream that would have worked is worse than serving one that produces nothing.
+        not to the session. `_wait_for_parameter_sets` reads on for those sets first; if the
+        stream has none to offer, the cache another session filled or the handshake's stream
+        head is written ahead of the join so FFmpeg reads from the first decodable frame.
+        With none of those, a short or undecodable prefix still falls back to the `mpeg`
+        demuxer with a warning: the transport can be read wrong in one direction -- a first
+        byte carrying RTP's version bits is not rare -- and refusing to serve a stream that
+        would have worked is worse than serving one that produces nothing. A continuous RTP
+        stream of real media that never names its codec is refused by the wait instead.
         """
         data = b"".join(packets)
         transport = classify_payload(data)[0] if data else "UNKNOWN"
@@ -847,7 +981,7 @@ class CloudSession:
                 return _PayloadPlan(transport, _MPEG_PS_DEMUXER, None, None, packets)
             self._remember_parameter_sets(packets, codec, payload_type)
             return _PayloadPlan(transport, codec, codec, payload_type, packets)
-        if self._media_key is not None:
+        if self._media_key is not None and not self._rtp_key_refused:
             # An encrypted H.264 SPS cannot name its codec -- its profile byte is body,
             # and encrypted -- so the clear detection above found nothing. The key
             # decides: the candidate whose sets read once decrypted is the codec.
@@ -879,7 +1013,27 @@ class CloudSession:
                 )
                 return _PayloadPlan(transport, _MPEG_PS_DEMUXER, None, None, packets)
         cached = self._cached_parameter_sets()
-        if cached is None:
+        if cached is not None:
+            codec, payload_type, prelude = cached
+            return self._rtp_prelude_plan(
+                codec=codec,
+                payload_type=payload_type,
+                prelude=prelude,
+                packets=packets,
+                source="this stream joined one already in flight, so the video opens "
+                "on the sets an earlier session of this camera cached",
+            )
+        if self._head_sets is not None and self._head_sets.complete:
+            payload_type = _video_payload_type(packets)
+            if payload_type is not None:
+                return self._rtp_prelude_plan(
+                    codec=self._head_sets.codec,
+                    payload_type=payload_type,
+                    prelude=self._head_sets.as_annex_b(),
+                    packets=packets,
+                    source="the video opens on the parameter sets the VTM handshake carried",
+                )
+        if warn:
             _LOGGER.warning(
                 "[FFmpeg] %spayload transport=RTP but none of the first %d video packets "
                 "carries an H.264 or HEVC parameter set; leaving it to FFmpeg's `%s` demuxer, "
@@ -888,39 +1042,47 @@ class CloudSession:
                 len(packets),
                 _MPEG_PS_DEMUXER,
             )
-            return _PayloadPlan(transport, _MPEG_PS_DEMUXER, None, None, packets)
-        cached_codec, cached_payload_type, prelude = cached
+        return _PayloadPlan(transport, _MPEG_PS_DEMUXER, None, None, packets)
+
+    def _rtp_prelude_plan(  # noqa: PLR0913 - one per fact the plan needs, named at the call site
+        self,
+        *,
+        codec: str,
+        payload_type: int | None,
+        prelude: bytes,
+        packets: tuple[bytes, ...],
+        source: str,
+    ) -> _PayloadPlan:
+        """Open a setless RTP join on parameter sets obtained outside its own packets."""
         if (
             self._saw_encrypted
             and self._media_key is not None
             and self._rtp_decryptor is None
             and not self._rtp_key_refused
         ):
-            # An encrypted RTP stream joined mid-GOP: the cache holds the sets an
-            # earlier session of this camera decrypted, and this one's slices are
-            # encrypted the same way -- without a decryptor of its own, the prelude
-            # would be the only clear thing it ever serves.
+            # An encrypted RTP stream joined one already in flight: the sets came from
+            # an earlier session or the handshake, and this one's slices are encrypted
+            # the same way -- without a decryptor of its own, the prelude would be the
+            # only clear thing it ever serves.
             self._rtp_decryptor = NalBodyDecryptor(
                 self._media_key,
-                nalu_header_size=2 if cached_codec == HEVC else 1,
+                nalu_header_size=2 if codec == HEVC else 1,
             )
             _LOGGER.info(
                 "[FFmpeg] %sthis encrypted RTP stream joined one already in flight: "
-                "decrypting its slices with the camera's media key, on the sets an "
-                "earlier session cached",
+                "decrypting its slices with the camera's media key, on sets obtained "
+                "outside this session",
                 self._label(),
             )
         _LOGGER.info(
-            "[FFmpeg] %snone of the first %d video packets carries a parameter set: this "
-            "stream joined one already in flight, so the video opens on the sets an "
-            "earlier session of this camera cached, and the picture is clean from the "
-            "next keyframe on",
+            "[FFmpeg] %snone of the first %d video packets carries a parameter set: %s, "
+            "and the picture is clean from the next keyframe on",
             self._label(),
             len(packets),
+            source,
         )
         return _PayloadPlan(
-            transport, cached_codec, cached_codec, cached_payload_type, packets,
-            parameter_prelude=prelude,
+            "RTP", codec, codec, payload_type, packets, parameter_prelude=prelude
         )
 
     def _read_head(self, stream: Any) -> streamhead.HeadSets | None:

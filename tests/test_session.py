@@ -3313,3 +3313,125 @@ def test_the_head_is_read_from_the_handshake(fake_ffmpeg, caplog) -> None:
         assert session._read_head(NotBase64Stream()) is None  # noqa: SLF001
     assert any("cannot read" in message for message in caplog.messages)
     del streamhead
+
+
+def test_an_rtp_join_waits_for_parameter_sets_past_the_prefix(vtm, fake_ffmpeg, caplog) -> None:
+    """Issue #5: RTP slices with no parameter set in the first eight packets.
+
+    The camera sends its parameter sets a few packets into the stream. Deciding on the
+    eight-packet prefix alone handed the whole RTP stream to FFmpeg's `mpeg` demuxer,
+    which cannot read a byte of it; reading on for a bounded window catches the sets
+    and starts FFmpeg on the elementary stream they name.
+    """
+    caplog.set_level(logging.INFO)
+    pps = b"\x68\xee\x38\x80"
+    slices = [
+        video(rtp_packet(b"\x41\x9a\x00" + bytes([index]), payload_type=96))
+        for index in range(8)
+    ]
+    vtm(
+        slices
+        + [
+            video(rtp_packet(SPS_PAYLOAD, payload_type=96)),
+            video(rtp_packet(pps, payload_type=96)),
+            video(rtp_packet(b"\x41\x9a\x00\xff", payload_type=96)),
+        ],
+        silent_after=False,
+    )
+    session = CloudSession(object(), "JG1234567", ffmpeg_path=fake_ffmpeg, first_video_timeout=0)
+    sink = Sink()
+    thread, errors = run_in_thread(session, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert not thread.is_alive()
+    assert errors == []
+    # The sets arrived in-band past the prefix, so they appear in stream order rather
+    # than as a prelude: FFmpeg was started on the elementary stream they named.
+    assert sink.data.startswith(START_CODE + b"\x41\x9a\x00\x00")
+    assert (
+        START_CODE + SPS_PAYLOAD + START_CODE + pps + START_CODE + b"\x41\x9a\x00\xff"
+        in sink.data
+    )
+    assert not any("leaving it to FFmpeg's `mpeg` demuxer" in r.message for r in caplog.records)
+
+
+def test_an_rtp_join_opens_on_the_handshake_stream_head(vtm, fake_ffmpeg, caplog) -> None:
+    """A cold-cache RTP join can still open on the parameter sets the handshake carried.
+
+    `_read_head` validates those sets for every session, but only the MPEG-PS path ever
+    used them: an RTP join with a cold cache and no sets in its prefix fell back to the
+    `mpeg` demuxer even when the handshake held exactly the sets it needed.
+    """
+    import base64  # noqa: PLC0415 - local to the case
+
+    from ezviz_stream_bridge import streamhead  # noqa: PLC0415 - local to the case
+
+    caplog.set_level(logging.INFO)
+    pps = b"\x68\xee\x38\x80"
+    head = streamhead.parameter_sets(START_CODE + SPS_PAYLOAD + START_CODE + pps)
+    assert head is not None
+
+    class HeadVtmStream(FakeVtmStream):
+        stream_info = type(
+            "Info",
+            (),
+            {"streamhead": base64.b64encode(START_CODE + SPS_PAYLOAD + START_CODE + pps).decode()},
+        )()
+
+        def __init__(
+            self, sock: socket.socket, packets: list[FakePacket], *, silent_after: bool = False
+        ):
+            super().__init__(sock, packets, silent_after=False)
+
+    vtm(
+        [
+            video(rtp_packet(b"\x41\x9a\x00" + bytes([index]), payload_type=96))
+            for index in range(8)
+        ],
+        silent_after=False,
+        stream_class=HeadVtmStream,
+    )
+    session = CloudSession(object(), "JG1234567", ffmpeg_path=fake_ffmpeg, first_video_timeout=0)
+    sink = Sink()
+    thread, errors = run_in_thread(session, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert not thread.is_alive()
+    assert errors == []
+    assert sink.data.startswith(
+        START_CODE + SPS_PAYLOAD + START_CODE + pps + START_CODE + b"\x41\x9a\x00\x00"
+    )
+    assert not any("leaving it to FFmpeg's `mpeg` demuxer" in r.message for r in caplog.records)
+
+
+def test_an_rtp_stream_with_no_sets_fails_instead_of_hanging_on_mpeg(
+    vtm, fake_ffmpeg, caplog
+) -> None:
+    """Issue #5's dead end: confirmed RTP media, no parameter sets anywhere to open on.
+
+    Handing that payload to FFmpeg's `mpeg` demuxer produced zero bytes for the whole
+    session (45 seconds and 2,885 packets in the report). Ending the session with an
+    explicit error instead closes the HTTP response at once and lets the consumer
+    reconnect with a fresh VTM session that may open on a keyframe.
+    """
+    caplog.set_level(logging.INFO)
+    vtm(
+        [
+            video(rtp_packet(b"\x41\x9a\x00" + bytes([index]), payload_type=96))
+            for index in range(12)
+        ],
+        silent_after=False,
+    )
+    session = CloudSession(object(), "JG1234567", ffmpeg_path=fake_ffmpeg, first_video_timeout=0)
+    sink = Sink()
+    thread, errors = run_in_thread(session, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert not thread.is_alive()
+    assert len(errors) == 1
+    assert isinstance(errors[0], session_module.CodecInitializationError)
+    assert "parameter set" in str(errors[0])
+    assert "12" in str(errors[0])
+    assert not sink.data
+    assert not any("leaving it to FFmpeg's `mpeg` demuxer" in r.message for r in caplog.records)
+

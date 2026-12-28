@@ -145,10 +145,16 @@ This project is the part that has to keep working for weeks unattended:
   when a later join starts without VPS/SPS/PPS, it writes the cached sets first in a new
   timestamped video PES, inside a pack header copied from that camera's stream. FFmpeg
   then reads the original PS, including its audio, and the next keyframe can decode. A cold
-  cache, with no earlier session supplying complete sets, keeps the old behaviour because the
-  bridge cannot reconstruct sets it has never seen. The cache keeps each camera's last complete
-  sets and has no expiry; a camera that changes its encoder parameters may therefore need
-  a fresh session that supplies the new complete set before later joins use it.
+  cache is not a dead end: the bridge reads on for up to ten seconds past the eight-packet
+  prefix for a parameter set the camera's next keyframe carries, and can open an RTP join on
+  the parameter sets the VTM handshake carried (see below). Only a continuous RTP stream of
+  real media that still yields no readable set — with nothing cached, nothing in the head and
+  no key that decrypts it — ends with an explicit codec-initialisation error instead of
+  holding the HTTP response open while FFmpeg produces zero bytes; the consumer can then
+  reconnect with a fresh session that may open on a keyframe. A prefix whose transport was
+  merely read wrong keeps the old warning-and-serve behaviour. The cache keeps each camera's
+  last complete sets and has no expiry; a camera that changes its encoder parameters may
+  therefore need a fresh session that supplies the new complete set before later joins use it.
 - **The VTM handshake's stream head is a mid-GOP join's parameter sets.** The StreamInfoRsp
   the cloud answers the session's start with carries a `streamhead` field: the codec header
   (H.264 SPS/PPS, HEVC VPS/SPS/PPS) the camera's stream opened with, out of band. A camera
@@ -162,10 +168,10 @@ This project is the part that has to keep working for weeks unattended:
   no offsets, and carries the sets embedded at a position nothing in it names, so the units
   inside it are scanned for — a byte that reads as an H.264 SPS header naming a real profile,
   followed by one that reads as a PPS, is where they start. Either way the bridge opens a
-  mid-GOP MPEG-PS join on the head: the sets wrapped in a pack of the camera's own framing,
-  before the camera's first packet. A handshake that carries no head, or one that does not
-  read, is logged with the head's own bytes — the head is the diagnostic ground for exactly
-  this failure.
+  mid-GOP join on the head: for MPEG-PS, the sets wrapped in a pack of the camera's own
+  framing; for RTP, as an Annex-B prelude ahead of the join's depacketized slices. A
+  handshake that carries no head, or one that does not read, is logged with the head's own
+  bytes — the head is the diagnostic ground for exactly this failure.
 - **FFmpeg's probe of a container input waits out a keyframe interval.** FFmpeg's own probe
   of an `mpeg` or `mpegts` input gives up once it has read about five MiB without the stream
   parameters -- a mid-GOP join of a camera whose keyframe interval is longer than that then
@@ -238,7 +244,9 @@ This project is the part that has to keep working for weeks unattended:
   the camera is the behaviour a single stream wants.
 - **A stream that produces nothing now says which of the two it is.** A payload that is
   RTP with no H.264 or HEVC parameter set to name it, and packets the depacketizer cannot
-  read, are counted and logged rather than left as a bare `bytes=0`. One RTP session can
+  read, are counted and logged rather than left as a bare `bytes=0`: a continuous RTP stream
+  with no set to open on ends with the packet count and the options that can help, instead of
+  sitting open while FFmpeg produces nothing. One RTP session can
   carry more than one payload type — the CS-C8c sends its metadata alongside its video — and
   the count of what was skipped does not say what it was, so a session that saw a second type
   also reports what each type carried: how many packets, how many of them held media at all,
