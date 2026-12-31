@@ -733,7 +733,11 @@ def test_mpeg_ps_mid_gop_join_gets_cached_hevc_sets(vtm, fake_ffmpeg, caplog) ->
     thread.join(timeout=TEARDOWN_LIMIT)
     assert not thread.is_alive()
     assert errors == []
-    assert bytes(sink.data) == slices * 8 + opened
+    cached = parameter_cache.cached_ps("PS1234567")
+    assert cached is not None
+    # The sets the wait found are written at the head as a prelude too, so FFmpeg opens on
+    # them without walking to that keyframe (0.5.6).
+    assert bytes(sink.data) == make_prelude(cached) + slices * 8 + opened
 
     joined = pack + pes(start + b"\x02\x01\x80")
     vtm([video(joined)], silent_after=False)

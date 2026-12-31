@@ -30,6 +30,14 @@ _TIMELINE_CARRYING_DEMUXERS = (_MPEG_PS_DEMUXER, _MPEG_TS_DEMUXER)
 # instead of after five seconds. It stays under the thirty seconds go2rtc gives a source
 # that has produced nothing, so a go2rtc-driven consumer is still served in time.
 _PROBE_DURATION_US = 25_000_000
+# A plain MPEG-PS input, though, has had its parameter sets awaited by the session itself
+# since 0.5.4 (and written at the head as a prelude when it had to read on for them), so
+# the probe has nothing left to wait for -- yet FFmpeg still ran its whole analyzeduration:
+# measured on the CPD5 (2026-12-31, the add-on image), 21.6 s of wall time after a prelude
+# that already carried the sets, 28.2 s from the consumer's connect: inside go2rtc's 30 s
+# by 1.8 s. A short window keeps the first byte comfortably inside it. MPEG-TS keeps the
+# long one: no session-side wait exists for it.
+_PS_PROBE_DURATION_US = 5_000_000
 _PROBE_SIZE = 64 * 1024 * 1024
 
 
@@ -66,7 +74,12 @@ def remux_argv(
         # A per-input option, so it belongs before `-i`: the probe reads the same pipe
         # the session feeds, and a window that spans a keyframe is what turns a mid-GOP
         # join into a served stream instead of a remux failure.
-        argv += ["-analyzeduration", str(_PROBE_DURATION_US), "-probesize", str(_PROBE_SIZE)]
+        duration = (
+            _PROBE_DURATION_US
+            if plan.demuxer == _MPEG_TS_DEMUXER
+            else _PS_PROBE_DURATION_US
+        )
+        argv += ["-analyzeduration", str(duration), "-probesize", str(_PROBE_SIZE)]
     argv += ["-i", "pipe:0"]
     if audio_fd is not None:
         # The audio is the one input that keeps the clock it is given, so it is the

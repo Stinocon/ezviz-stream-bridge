@@ -904,7 +904,12 @@ class CloudSession:
             sets.codec,
             len(packets),
         )
-        return replace(plan, packets=tuple(packets))
+        # Prepended as a prelude too, the way the cached and head paths do: the sets are
+        # somewhere inside the buffered packets, and FFmpeg opened on the head is what
+        # lets its probe end at once instead of walking to that keyframe.
+        return replace(
+            plan, packets=tuple(packets), container_prelude=make_ps_prelude(sets)
+        )
 
     def _with_audio(self, plan: _PayloadPlan, packets_iter: Iterator[Any]) -> _PayloadPlan:
         """Read on until the camera's audio shows up, or the window closes.

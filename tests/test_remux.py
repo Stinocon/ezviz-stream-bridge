@@ -20,7 +20,7 @@ def test_mpeg_ps_keeps_its_own_timestamps() -> None:
 
     assert argv == [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
-        "-f", "mpeg", "-analyzeduration", "25000000", "-probesize", "67108864", "-i", "pipe:0",
+        "-f", "mpeg", "-analyzeduration", "5000000", "-probesize", "67108864", "-i", "pipe:0",
         "-an", "-c", "copy", "-f", "mpegts", "pipe:1",
     ]  # fmt: skip
 
@@ -63,12 +63,15 @@ def test_a_container_stream_is_probed_for_a_keyframe() -> None:
     is the binding limit on a slow stream and probesize on a fast one.
     """
 
-    for demuxer in ("mpeg", "mpegts"):
+    for demuxer, duration in (("mpeg", "5000000"), ("mpegts", "25000000")):
         argv = remux_argv(
             "ffmpeg", _PayloadPlan(demuxer.upper(), demuxer, None, None, ()), log_level="error"
         )
 
-        assert argv[argv.index("-analyzeduration") + 1] == "25000000", demuxer
+        # MPEG-PS waits for its sets in the session (and writes them at the head), so its
+        # probe window is short again; MPEG-TS has no session-side wait and keeps the long
+        # one, measured against a keyframe interval longer than FFmpeg's default.
+        assert argv[argv.index("-analyzeduration") + 1] == duration, demuxer
         assert argv[argv.index("-probesize") + 1] == str(64 * 1024 * 1024), demuxer
         assert argv.index("-probesize") < argv.index("pipe:0"), demuxer
 

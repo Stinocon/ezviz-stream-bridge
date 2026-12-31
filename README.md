@@ -192,7 +192,10 @@ This project is the part that has to keep working for weeks unattended:
   gives a source that has produced nothing: a join that catches its keyframe within the window
   is served from it, and one that never carries its parameters fails after the window with a
   log that says so. A stream whose parameters arrive early still probes early -- the window is
-  a bound, not a delay.
+  a bound, not a delay. Since 0.5.4 that wait for MPEG-PS belongs to the session (above), and
+  since 0.5.6 the MPEG-PS probe is back to 5 s: with the sets in hand FFmpeg still ran its
+  full 25 s window (21.6 s measured on the CPD5 after a prelude that already carried them --
+  28.2 s from the consumer's connect, 1.8 s inside go2rtc's 30 s). MPEG-TS keeps the long one.
 - **A camera on the bridge's own network can be served from its own LAN stream.** The
   cloud session joins a stream the camera is already sending, and a camera that never
   repeats its parameter sets in-band — measured on a CPD5 doorphone: twenty-five
