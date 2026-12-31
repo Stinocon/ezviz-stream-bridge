@@ -39,6 +39,11 @@ _PARAMETER_SETS_LOCK = threading.Lock()
 _PS_PARAMETER_SETS: dict[str, PsParameterSets] = {}
 # Where the cache is persisted, when the proxy was given a file; None keeps it in memory.
 _CACHE_FILE: Path | None = None
+# The serials this process has itself learned sets for since the last write: only these
+# are laid over the file. One proxy process runs per camera, so rewriting the whole
+# in-memory cache would erase what the other cameras' proxies had written.
+_DIRTY_RTP: set[str] = set()
+_DIRTY_PS: set[str] = set()
 
 
 def use_file(path: Path) -> None:
@@ -139,20 +144,39 @@ def _encode(sets: PsParameterSets) -> dict[str, Any]:
 
 
 def _save_locked() -> None:
-    """Write the whole cache to its file, atomically; a failed write is logged, not raised."""
+    """Merge the entries this process learned into the file, atomically; a failed write is
+    logged, not raised.
+
+    Read-merge-write, not write: one proxy process runs per camera and each learns only its
+    own serial, so writing its in-memory cache alone would erase the entries every other
+    camera's proxy had written. The file is read back, this process's *dirty* serials are
+    laid over it, and the result replaces it in one `os.replace`, so a camera's write
+    leaves every other camera's latest entry alone (and a serial a sibling wrote after
+    this process loaded is never rolled back to the copy it holds in memory).
+    """
     if _CACHE_FILE is None:
         return
-    payload = {
-        "rtp": {
-            serial: {
-                "codec": codec,
-                "payload_type": payload_type,
-                "prelude": base64.b64encode(prelude).decode("ascii"),
-            }
-            for serial, (codec, payload_type, prelude) in _PARAMETER_SETS.items()
-        },
-        "ps": {serial: _encode(sets) for serial, sets in _PS_PARAMETER_SETS.items()},
+    try:
+        existing = json.loads(_CACHE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        existing = {}
+    if not isinstance(existing, dict):
+        existing = {}
+    rtp = existing.get("rtp")
+    ps = existing.get("ps")
+    payload: dict[str, Any] = {
+        "rtp": dict(rtp) if isinstance(rtp, dict) else {},
+        "ps": dict(ps) if isinstance(ps, dict) else {},
     }
+    for serial in _DIRTY_RTP:
+        codec, payload_type, prelude = _PARAMETER_SETS[serial]
+        payload["rtp"][serial] = {
+            "codec": codec,
+            "payload_type": payload_type,
+            "prelude": base64.b64encode(prelude).decode("ascii"),
+        }
+    for serial in _DIRTY_PS:
+        payload["ps"][serial] = _encode(_PS_PARAMETER_SETS[serial])
     tmp = _CACHE_FILE.with_name(_CACHE_FILE.name + ".tmp")
     try:
         with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as handle:
@@ -160,12 +184,16 @@ def _save_locked() -> None:
         os.replace(tmp, _CACHE_FILE)
     except OSError as err:
         _LOGGER.warning("The parameter-set cache could not be written to %s (%s)", _CACHE_FILE, err)
+        return
+    _DIRTY_RTP.clear()
+    _DIRTY_PS.clear()
 
 
 def remember(serial: str, codec: str, payload_type: int, prelude: bytes) -> None:
     """Keep the Annex-B parameter sets an RTP stream of `serial` opened with."""
     with _PARAMETER_SETS_LOCK:
         _PARAMETER_SETS[serial] = (codec, payload_type, prelude)
+        _DIRTY_RTP.add(serial)
         _save_locked()
 
 
@@ -179,6 +207,7 @@ def remember_ps(serial: str, sets: PsParameterSets) -> None:
     """Keep the parameter sets, and their PS framing, an MPEG-PS stream opened with."""
     with _PARAMETER_SETS_LOCK:
         _PS_PARAMETER_SETS[serial] = sets
+        _DIRTY_PS.add(serial)
         _save_locked()
 
 
@@ -189,7 +218,7 @@ def cached_ps(serial: str) -> PsParameterSets | None:
 
 
 def clear() -> None:
-    """Forget every camera's sets and the file they were persisted to.
+    """Forget every camera's sets, the dirty marks, and the file they were persisted to.
 
     For tests: a warm cache would make one depend on another, and the file binding would
     leak one test's temporary directory into the next.
@@ -198,4 +227,6 @@ def clear() -> None:
     with _PARAMETER_SETS_LOCK:
         _PARAMETER_SETS.clear()
         _PS_PARAMETER_SETS.clear()
+        _DIRTY_RTP.clear()
+        _DIRTY_PS.clear()
         _CACHE_FILE = None

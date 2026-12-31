@@ -274,3 +274,7 @@ class _PayloadPlan:
     parameter_prelude: bytes = b""
     # An MPEG-PS pack and timestamped video PES carrying cached HEVC parameter sets.
     container_prelude: bytes = b""
+    # An MPEG-PS join whose parameter sets the session cannot wait for (an encrypted or
+    # key-refused stream: the sets read only through a decryptor, mid-stream): FFmpeg's
+    # probe is still the only wait it has, and it keeps the long window for it.
+    long_probe: bool = False

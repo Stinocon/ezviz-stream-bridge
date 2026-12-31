@@ -76,7 +76,7 @@ def remux_argv(
         # join into a served stream instead of a remux failure.
         duration = (
             _PROBE_DURATION_US
-            if plan.demuxer == _MPEG_TS_DEMUXER
+            if plan.demuxer == _MPEG_TS_DEMUXER or plan.long_probe
             else _PS_PROBE_DURATION_US
         )
         argv += ["-analyzeduration", str(duration), "-probesize", str(_PROBE_SIZE)]

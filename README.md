@@ -167,6 +167,8 @@ This project is the part that has to keep working for weeks unattended:
   It is written through to `--parameter-cache-file` (the add-on's supervisor points that at
   `ezviz_parameter_sets.json` beside the token) on every remember, so the sets a session paid
   a keyframe to learn survive a restart — a CPD5 lost them on every service restart until 0.5.4.
+  The write is a read-merge-write of that file, not a rewrite: one proxy runs per camera and
+  they share the file, so a camera's new sets leave every other camera's entry alone.
 - **The VTM handshake's stream head is a mid-GOP join's parameter sets.** The StreamInfoRsp
   the cloud answers the session's start with carries a `streamhead` field: the codec header
   (H.264 SPS/PPS, HEVC VPS/SPS/PPS) the camera's stream opened with, out of band. A camera
@@ -195,7 +197,9 @@ This project is the part that has to keep working for weeks unattended:
   a bound, not a delay. Since 0.5.4 that wait for MPEG-PS belongs to the session (above), and
   since 0.5.6 the MPEG-PS probe is back to 5 s: with the sets in hand FFmpeg still ran its
   full 25 s window (21.6 s measured on the CPD5 after a prelude that already carried them --
-  28.2 s from the consumer's connect, 1.8 s inside go2rtc's 30 s). MPEG-TS keeps the long one.
+  28.2 s from the consumer's connect, 1.8 s inside go2rtc's 30 s). MPEG-TS keeps the long one,
+  and so does an MPEG-PS join the session cannot wait for — an encrypted (or key-refused)
+  stream, whose sets read only through the decryptor mid-stream.
 - **A camera on the bridge's own network can be served from its own LAN stream.** The
   cloud session joins a stream the camera is already sending, and a camera that never
   repeats its parameter sets in-band — measured on a CPD5 doorphone: twenty-five

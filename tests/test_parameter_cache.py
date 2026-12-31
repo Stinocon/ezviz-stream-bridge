@@ -100,6 +100,33 @@ def test_a_malformed_entry_is_skipped_without_losing_the_good_one(tmp_path: Path
     assert parameter_cache.cached("BAD") is None
 
 
+def test_one_cameras_write_leaves_another_cameras_entry_alone(tmp_path: Path) -> None:
+    """One proxy runs per camera: a write is merged into the file, never blind.
+
+    Each process holds only its own serial in memory, and the other cameras' proxies write
+    the same file. Rewriting the in-memory cache alone would erase what they learned, or
+    roll it back to the copy this process loaded before they wrote.
+    """
+    cache_file = tmp_path / "ezviz_parameter_sets.json"
+    parameter_cache.clear()
+    parameter_cache.use_file(cache_file)
+    parameter_cache.remember(_SERIAL, "h264", 96, b"\x00\x00\x00\x01\x67")
+    # A sibling proxy (another process) stores its own camera's sets in the same file.
+    on_disk = json.loads(cache_file.read_text(encoding="utf-8"))
+    on_disk["rtp"]["OTHER123"] = {"codec": "h264", "payload_type": 96, "prelude": "AAAB"}
+    on_disk["ps"]["OTHER123"] = {"codec": "h264", "stream_id": 224, "pack_header": "AAAB",
+                                  "vps": [], "sps": [], "pps": []}
+    cache_file.write_text(json.dumps(on_disk), encoding="utf-8")
+
+    # This proxy learns a new value for its own camera.
+    parameter_cache.remember(_SERIAL, "h264", 96, b"\x00\x00\x00\x01\x68")
+
+    merged = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert merged["rtp"]["OTHER123"] == {"codec": "h264", "payload_type": 96, "prelude": "AAAB"}
+    assert "OTHER123" in merged["ps"]
+    assert merged["rtp"][_SERIAL]["prelude"] == "AAAAAWg="  # base64 of b"\x00\x00\x00\x01\x68"
+
+
 def test_an_unwritable_file_does_not_fail_the_remember() -> None:
     """A cache that cannot be written is still a cache the running session can use."""
     parameter_cache.clear()

@@ -76,6 +76,22 @@ def test_a_container_stream_is_probed_for_a_keyframe() -> None:
         assert argv.index("-probesize") < argv.index("pipe:0"), demuxer
 
 
+def test_an_encrypted_mpg_ps_join_keeps_the_long_probe() -> None:
+    """A set-less join the session cannot wait for still relies on FFmpeg's probe.
+
+    An encrypted (or key-refused) MPEG-PS stream reads its sets only through a decryptor,
+    mid-stream, so the session-side wait is skipped for it and the old long window has to
+    stay: 5 s there would fail a camera whose keyframe is further away than that.
+    """
+    argv = remux_argv(
+        "ffmpeg",
+        _PayloadPlan("MPEG_PS", "mpeg", None, None, (), long_probe=True),
+        log_level="error",
+    )
+
+    assert argv[argv.index("-analyzeduration") + 1] == "25000000"
+
+
 def test_an_elementary_stream_gets_no_probe_window() -> None:
     """The wallclock inputs open on parameter sets the bridge hands them, not on FFmpeg's probe."""
 

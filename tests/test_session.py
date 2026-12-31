@@ -2803,6 +2803,36 @@ def test_an_encrypted_ps_join_mid_gop_engages_and_caches_the_next_keyframe(
     assert HEVC_VPS in cached.as_annex_b()
 
 
+def test_an_encrypted_ps_join_asks_for_the_long_ffmpeg_probe(
+    vtm, fake_ffmpeg, monkeypatch
+) -> None:
+    """The set-less encrypted join cannot use the session's wait: FFmpeg keeps the long probe."""
+    slice_unit = b"\x26\x01\x80" + b"\x55" * 100
+    join_bodies = _ps_bodies_of(_encrypted_nal(slice_unit), count=2) * 4
+    vtm(join_bodies, silent_after=False)
+    captured: dict[str, object] = {}
+    real = session_module.CloudSession._launch_remux
+
+    def spy(self, plan):  # noqa: ANN001, ANN202 - a bound method shape the test spies on
+        captured["plan"] = plan
+        return real(self, plan)
+
+    monkeypatch.setattr(session_module.CloudSession, "_launch_remux", spy)
+    session = CloudSession(
+        object(),
+        "EK7654321",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+        media_key=MEDIA_KEY,
+    )
+    thread, errors = run_in_thread(session, Sink())
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert errors == []
+    plan = captured["plan"]
+    assert plan.long_probe is True
+
+
 def test_a_key_that_failed_the_prefix_trial_is_not_engaged_mid_stream(
     vtm, fake_ffmpeg
 ) -> None:

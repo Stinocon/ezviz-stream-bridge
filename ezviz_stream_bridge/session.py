@@ -742,23 +742,32 @@ class CloudSession:
         # to this first reading: a parameter set just past the prefix can still name the
         # codec, and warning before looking for it would describe a demuxer never used.
         plan = self._decide(prefix, warn=False)
-        if _is_unreadable_rtp(plan):
-            plan = self._wait_for_parameter_sets(plan, packets_iter)
-        elif (
-            plan.transport == "MPEG_PS"
-            and self._ps_prefix_without_sets
-            # An encrypted stream keeps its old path: the mid-stream decryption
-            # engagement is what serves it, and its sets read only through the key.
-            and not self._saw_encrypted
-            and not self._ps_key_refused
-        ):
-            plan = self._wait_for_ps_parameter_sets(plan, packets_iter)
+        plan = self._settle_parameter_sets(plan, packets_iter)
         if plan.codec is not None:
             # Only for a payload the session depacketizes: an MPEG-PS session carries
             # whatever it carries, and making it wait for a second payload type would be a
             # latency bought for a question that path cannot have.
             plan = self._with_audio(plan, packets_iter)
         return plan, packets_iter
+
+    def _settle_parameter_sets(
+        self, plan: _PayloadPlan, packets_iter: Iterator[Any]
+    ) -> _PayloadPlan:
+        """Wait for the parameter sets the prefix did not carry, or say what FFmpeg must.
+
+        RTP with no codec waits for the sets its next keyframe carries (since 0.5.3). An
+        MPEG-PS join with no sets does the same (since 0.5.4), except for a stream that
+        is encrypted or whose key was refused: its sets read only through the decryptor,
+        mid-stream, so the session cannot wait for them and FFmpeg's probe keeps the long
+        window that used to cover that case (`long_probe`).
+        """
+        if _is_unreadable_rtp(plan):
+            return self._wait_for_parameter_sets(plan, packets_iter)
+        if plan.transport == "MPEG_PS" and self._ps_prefix_without_sets:
+            if self._saw_encrypted or self._ps_key_refused:
+                return replace(plan, long_probe=True)
+            return self._wait_for_ps_parameter_sets(plan, packets_iter)
+        return plan
 
     def _wait_for_parameter_sets(
         self, plan: _PayloadPlan, packets_iter: Iterator[Any]
