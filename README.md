@@ -148,7 +148,8 @@ This project is the part that has to keep working for weeks unattended:
   alone;
   when a later join starts without VPS/SPS/PPS, it writes the cached sets first in a new
   timestamped video PES, inside a pack header copied from that camera's stream. FFmpeg
-  then reads the original PS, including its audio, and the next keyframe can decode. A cold
+  then reads the original PS (video only, see the audio bullet below) and the next keyframe
+  can decode. A cold
   cache is not a dead end: the bridge reads on for up to ten seconds past the eight-packet
   prefix for a parameter set the camera's next keyframe carries, and can open an RTP join on
   the parameter sets the VTM handshake carried (see below). Only a continuous RTP stream of
@@ -220,11 +221,16 @@ This project is the part that has to keep working for weeks unattended:
   Encryption on keeps the cloud stream, which is where the bridge can decrypt it. The
   on-demand rule is unchanged: no consumer, no stream — and a battery camera is woken
   by a LAN stream exactly as it is by a cloud one.
-- **Audio is depacketized too, when the camera sends it.** A camera that puts its video on RTP
-  puts its sound there as well, under a second payload type: RFC 3640 MPEG4-GENERIC in `AAC-hbr`
-  mode. It is the same problem twice. The payload carries no ADTS header, so one is rebuilt from
-  the `AudioSpecificConfig` the camera's own SDP would have carried, and FFmpeg is given a second
-  input for it.
+- **The audio this bridge serves is RTP's; a container's own track is left out.** A camera that
+  puts its video on RTP puts its sound there as well, under a second payload type: RFC 3640
+  MPEG4-GENERIC in `AAC-hbr` mode, depacketized as its own second FFmpeg input (below). What an
+  MPEG-PS stream carries inside its container is not mapped: FFmpeg cannot resolve this family's
+  in-container audio (a CPD5 doorbell's: read as mp2, `Header missing` from the first second), and
+  a stream without codec parameters keeps FFmpeg's probe running to its analyzeduration limit --
+  25.45 s measured -- after which the muxer fails the whole remux (`sample rate not set`, exit
+  234) even when the video's parameters were in hand. The remux is given `-an`, which serves the
+  video at once. Audio over MPEG-PS is therefore unavailable until a camera turns up whose track
+  FFmpeg can actually open.
 - **Of that configuration, one field is read and one is assumed, and the session says which.**
   The sample rate is not in the payload at all, so it comes from the family's SDP convention
   (AAC-LC, 16 kHz). The channel count is: an Access Unit opens with an element id that names one

@@ -21,8 +21,35 @@ def test_mpeg_ps_keeps_its_own_timestamps() -> None:
     assert argv == [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
         "-f", "mpeg", "-analyzeduration", "25000000", "-probesize", "67108864", "-i", "pipe:0",
-        "-c", "copy", "-f", "mpegts", "pipe:1",
+        "-an", "-c", "copy", "-f", "mpegts", "pipe:1",
     ]  # fmt: skip
+
+
+def test_a_container_stream_drops_its_own_audio() -> None:
+    """The container's audio track is not mapped: an unresolvable one blocks the video.
+
+    Measured on a CPD5 doorbell's MPEG-PS (2026-12-31): FFmpeg read the audio as mp2 and
+    reported `Header missing` from the first second, `avformat_find_stream_info` then
+    probed to its 25.45 s limit, and the muxer failed with `sample rate not set` -> exit
+    234 -- with the video parameters in hand. `-an` opens the stream at once.
+    """
+    for demuxer in ("mpeg", "mpegts"):
+        argv = remux_argv(
+            "ffmpeg", _PayloadPlan(demuxer.upper(), demuxer, None, None, ()), log_level="error"
+        )
+
+        assert "-an" in argv, demuxer
+        assert argv.index("-an") > argv.index("pipe:0"), demuxer
+
+
+def test_the_elementary_stream_audio_keeps_using_its_second_input() -> None:
+    """The RTP path's audio is a second input; `-an` must not silence it."""
+    argv = remux_argv(
+        "ffmpeg", _plan("h264", audio=104), log_level="error", audio_fd=7, audio_offset=0.0
+    )
+
+    assert "-an" not in argv
+    assert "pipe:7" in argv
 
 
 def test_a_container_stream_is_probed_for_a_keyframe() -> None:

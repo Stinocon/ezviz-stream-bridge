@@ -88,5 +88,16 @@ def remux_argv(
             "-i",
             f"pipe:{audio_fd}",
         ]
+    if plan.demuxer in _TIMELINE_CARRYING_DEMUXERS and audio_fd is None:
+        # A container's own audio track is left out. FFmpeg cannot resolve this family's
+        # in-container audio (a CPD5 doorbell's MPEG-PS audio: `Header missing` from the
+        # first second), and an audio stream with no codec parameters keeps
+        # `avformat_find_stream_info` probing until its analyzeduration limit -- 25.45 s
+        # measured, the same instant at which the whole remux then failed with `sample
+        # rate not set` and exit 234, even with the video's parameters in hand from the
+        # head. `-an` maps the video alone and FFmpeg opens in milliseconds; the RTP
+        # path's audio is a second *input* (audio_fd), not this container track, and is
+        # untouched.
+        argv += ["-an"]
     argv += ["-c", "copy", "-f", "mpegts", "pipe:1"]
     return argv
