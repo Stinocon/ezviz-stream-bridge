@@ -121,6 +121,9 @@ This project is the part that has to keep working for weeks unattended:
   its response closes — FFmpeg through go2rtc does exactly this — is made to wait instead of
   waking a camera that has only just fallen asleep. The cooldown is a pause between inbound
   requests, never a request the bridge originates, and it ends early if the consumer leaves.
+  The same pause follows a session that ended because the stream carried no usable parameter
+  sets: a CPD5 doorbell, 2 sessions served out of 221 in 7 h (2026-12-31), was being woken
+  about once a minute before this — the cooldown now doubles the wait on every failure.
 - **The payload is not always MPEG-PS, so the demuxer is decided, not assumed.** The VTM
   relay hands over whatever the camera produces, and this family produces both: MPEG-PS,
   which FFmpeg demuxes directly, and RTP carrying RFC 6184 H.264 or RFC 7798 HEVC. No
@@ -140,8 +143,9 @@ This project is the part that has to keep working for weeks unattended:
   parameter sets belong to the keyframe the stream opened with, not to the session, and a
   battery camera's keyframe interval is longer than any client waits. Such a join used to
   open FFmpeg's `mpeg` demuxer and produce nothing at all, `bytes=0`, until the client gave
-  up on it. The bridge now caches complete parameter sets per camera for both RTP and HEVC
-  inside MPEG-PS. For PS, it reads video PES payloads but leaves the camera's packets alone;
+  up on it. The bridge now caches complete parameter sets per camera for RTP and for H.264
+  and HEVC inside MPEG-PS. For PS, it reads video PES payloads but leaves the camera's packets
+  alone;
   when a later join starts without VPS/SPS/PPS, it writes the cached sets first in a new
   timestamped video PES, inside a pack header copied from that camera's stream. FFmpeg
   then reads the original PS, including its audio, and the next keyframe can decode. A cold
@@ -151,10 +155,17 @@ This project is the part that has to keep working for weeks unattended:
   real media that still yields no readable set — with nothing cached, nothing in the head and
   no key that decrypts it — ends with an explicit codec-initialisation error instead of
   holding the HTTP response open while FFmpeg produces zero bytes; the consumer can then
-  reconnect with a fresh session that may open on a keyframe. A prefix whose transport was
+  reconnect with a fresh session that may open on a keyframe. So does an MPEG-PS join that
+  carried no sets: the session waits for the camera's next keyframe for up to 30 s — past
+  the 25.45 s at which FFmpeg's probe used to give up, the instant a CPD5's rare keyframe
+  tended to arrive (two sessions served in 7 h, both at ~25.45 s; 219 ended empty) — and
+  hands FFmpeg the buffered stream once the sets are in it. A prefix whose transport was
   merely read wrong keeps the old warning-and-serve behaviour. The cache keeps each camera's
   last complete sets and has no expiry; a camera that changes its encoder parameters may
   therefore need a fresh session that supplies the new complete set before later joins use it.
+  It is written through to `--parameter-cache-file` (the add-on's supervisor points that at
+  `ezviz_parameter_sets.json` beside the token) on every remember, so the sets a session paid
+  a keyframe to learn survive a restart — a CPD5 lost them on every service restart until 0.5.4.
 - **The VTM handshake's stream head is a mid-GOP join's parameter sets.** The StreamInfoRsp
   the cloud answers the session's start with carries a `streamhead` field: the codec header
   (H.264 SPS/PPS, HEVC VPS/SPS/PPS) the camera's stream opened with, out of band. A camera
@@ -196,8 +207,16 @@ This project is the part that has to keep working for weeks unattended:
   the live layer the bridge serves does not carry. A camera with a stored verification
   code gets one more attempt before that fallback: the port-8000 HCNetSDK preview —
   the app's other LAN dialect, logged in with that code and running the app-observed
-  live-view plan, whose last step asks the camera for an I-frame. Every attempt names
-  itself in the log, so where a LAN path died is never a guess. A camera with Video
+  live-view plan, whose last step asks the camera for an I-frame. The whole LAN phase
+  shares one 3.5 s budget instead of handing each candidate its own `first_video_timeout`:
+  a kit serial plus two halves plus the command port at 25 s each put the cloud fallback
+  29-35 s after the consumer connected — past go2rtc's 30 s, so the fallback could never
+  serve the consumer whose request had paid for the LAN trial (measured on the CPD5,
+  2026-12-31). Every candidate draws from that one deadline and a spent LAN phase falls
+  straight back to the cloud. The command-port attempt names its endpoint and which
+  credential it logs in with: the verification code from the camera's options when there
+  is one, the stored media key otherwise — which is not guaranteed to be that code. Every
+  attempt names itself in the log, so where a LAN path died is never a guess. A camera with Video
   Encryption on keeps the cloud stream, which is where the bridge can decrypt it. The
   on-demand rule is unchanged: no consumer, no stream — and a battery camera is woken
   by a LAN stream exactly as it is by a cloud one.
@@ -347,7 +366,10 @@ sets the no-video budget (`0` disables it, restoring the pre-0.1.3 behaviour of 
 indefinitely), `--timeout-cooldown` sets how long a new session is withheld after a camera
 timeout (`0` disables it), `--audio-window` sets how long the session reads ahead for the
 camera's audio before starting FFmpeg (`0` serves video only), and `--max-stream-duration`
-sets the optional hard lifetime for a shared stream (`0` disables it). `--log-level debug` adds the
+sets the optional hard lifetime for a shared stream (`0` disables it). `--parameter-cache-file`
+points the per-camera parameter-set cache at a file so it survives a restart (the supervisor
+passes it, and passes `--verification-code-in-use` when the media key is the camera's
+verification code from the options). `--log-level debug` adds the
 consumer's request headers to the log.
 `--log-ffmpeg-stderr` captures FFmpeg's own diagnostics when a stream produces no output, and with
 it the leading packets of any payload that is not MPEG-PS, and — for a session that carries more

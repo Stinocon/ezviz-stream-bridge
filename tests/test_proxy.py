@@ -22,7 +22,11 @@ from ezviz_stream_bridge import __version__
 from ezviz_stream_bridge import proxy as proxy_module
 from ezviz_stream_bridge.lan import LanSession
 from ezviz_stream_bridge.proxy import PEER_POLL_INTERVAL, ProxyServer, _parse_args, watch_peer
-from ezviz_stream_bridge.session import CloudSession, SessionMetrics
+from ezviz_stream_bridge.session import (
+    CloudSession,
+    CodecInitializationError,
+    SessionMetrics,
+)
 from ezviz_stream_bridge.token import SESSION_REJECTED_EXIT
 
 
@@ -238,6 +242,32 @@ def test_no_video_arms_the_cooldown_like_a_camera_timeout() -> None:
     assert proxy_module._on_no_video(server, 1) == "no video"
     assert server.wake_failures == 1
     assert server.cooldown_remaining == 30.0
+    server.server_close()
+
+
+def test_no_parameter_sets_arms_the_cooldown_like_a_camera_timeout() -> None:
+    """A stream that cannot be opened holds the next wake-up back instead of looping.
+
+    Measured on a CPD5 doorbell (2026-12-31): a session that found no parameter sets
+    ended, the consumer reconnected at once, and the bridge ran 219 sessions in 7 h,
+    one cloud session and one camera wake-up each, for one served stream.
+    """
+    server, _clock = _cooldown_server(30.0)
+    err = CodecInitializationError("FFmpeg exited with status 234: no parameter sets")
+
+    assert proxy_module._on_cloud_error(server, 1, err) == "no parameter sets"
+    assert server.wake_failures == 1
+    assert server.cooldown_remaining == 30.0
+    server.server_close()
+
+
+def test_a_plain_cloud_error_does_not_arm_the_cooldown() -> None:
+    """The cooldown is for streams that could not be served, not for every cloud hiccup."""
+    server, _clock = _cooldown_server(30.0)
+
+    assert proxy_module._on_cloud_error(server, 1, PyEzvizError("HTTP 500")) == "error"
+    assert server.wake_failures == 0
+    assert server.cooldown_remaining == 0.0
     server.server_close()
 
 

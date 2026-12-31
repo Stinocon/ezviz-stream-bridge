@@ -531,3 +531,44 @@ def test_the_lan_preference_reaches_the_proxy_command(
     assert ("--prefer-lan" in command) is enabled
     # The other camera's flag is decided by its own entry, never by its neighbour.
     assert command.count("--prefer-lan") <= 1
+
+
+def test_a_verification_code_tells_the_proxy_the_command_port_uses_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The command-port login wants the camera's verification code, not a cloud key.
+
+    The proxy learns that the media key it holds IS that code as a presence flag: the
+    code itself stays in the media-key file and never reaches the command line.
+    """
+    captured: dict[str, list[str]] = {}
+
+    def fake_popen(command: list[str]) -> _FakeProcess:
+        captured["command"] = command
+        return _FakeProcess()
+
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", fake_popen)
+    options: dict[str, object] = {
+        "username": "user@example.com",
+        "password": "secret",
+        "region": "apiieu.ezvizlife.com",
+        "cameras": [
+            {
+                "serial": "BB1234567",
+                "port": 8558,
+                "prefer_lan": True,
+                "verification_code": "ZZYYXX",
+            },
+            {"serial": "CC7654321", "port": 8559, "prefer_lan": True},
+        ],
+        "log_level": "info",
+    }
+    supervisor = Supervisor(BridgeConfig.from_options(options), _FakeTokens())  # type: ignore[arg-type]
+    supervisor._start(supervisor._proxies[0])
+    with_code = captured["command"]
+    supervisor._start(supervisor._proxies[1])
+    without_code = captured["command"]
+
+    assert "--verification-code-in-use" in with_code
+    assert "--verification-code-in-use" not in without_code
+    assert "ZZYYXX" not in with_code

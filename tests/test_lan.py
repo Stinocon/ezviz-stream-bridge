@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 from pyezvizapi.exceptions import EzvizApiError, EzvizNoMediaError, PyEzvizError
 
-from ezviz_stream_bridge.lan import DEFAULT_LAN_BUDGET, LanSession
+from ezviz_stream_bridge.lan import DEFAULT_LAN_BUDGET, LAN_PHASE_BUDGET, LanSession
 
 
 class _FakeLiveStream:
@@ -231,7 +231,7 @@ def test_a_close_failure_after_serving_is_logged_not_fatal(caplog) -> None:
     assert "could not be verified" in caplog.text or "shut down" in caplog.text
 
 
-def test_a_zero_budget_uses_the_default_lan_budget() -> None:
+def test_a_zero_budget_uses_the_lan_phase_budget() -> None:
     seen: dict[str, float] = {}
 
     def noting_factory(  # noqa: PLR0913 - the LAN open call, every value named
@@ -251,7 +251,80 @@ def test_a_zero_budget_uses_the_default_lan_budget() -> None:
     session = _session(noting_factory, budget=0)
     session.run(_Sink())
 
-    assert seen["startup_timeout"] == DEFAULT_LAN_BUDGET
+    # The LAN attempt's budget is the phase's budget, capped by the configured one:
+    # an unbounded first_video_timeout still gets a positive, finite deadline.
+    assert seen["startup_timeout"] == pytest.approx(LAN_PHASE_BUDGET)
+    assert LAN_PHASE_BUDGET < DEFAULT_LAN_BUDGET
+
+
+def test_the_lan_attempts_share_one_deadline() -> None:
+    """A LAN phase that burns its budget falls back to the cloud instead of retrying.
+
+    Each candidate used to be handed a full first_video_timeout: on a doorbell kit
+    (serial, two halves, command port) that put the cloud fallback 29-35 s after the
+    consumer connected -- past go2rtc's 30 s source timeout, so the fallback could
+    never serve the consumer whose request had paid for the LAN attempts.
+    """
+    clock = {"t": 0.0}
+    calls: list[tuple[str | None, float]] = []
+
+    def burning(client, serial, *, cas_serial=None, startup_timeout, **kwargs):  # noqa: ANN001, ANN003
+        calls.append((cas_serial, startup_timeout))
+        clock["t"] += startup_timeout
+        raise PyEzvizError("nothing answered on the LAN")
+
+    cloud = _FakeCloud()
+    session = LanSession(
+        client=object(),
+        serial="BK2099082-BK2096757",
+        cloud=cloud,  # type: ignore[arg-type]
+        ffmpeg_path="ffmpeg",
+        first_video_timeout=25.0,
+        connection_id=1,
+        open_live=burning,
+        monotonic=lambda: clock["t"],
+    )
+    session.run(_Sink())
+
+    # One attempt got the whole phase's budget; the second candidate was never tried.
+    assert [written for written, _ in calls] == [None]
+    assert calls[0][1] == pytest.approx(LAN_PHASE_BUDGET)
+    assert cloud.ran.is_set()
+
+
+def test_the_command_port_draws_from_the_same_deadline() -> None:
+    """What is left of the LAN budget is what the command port gets, not a fresh one."""
+    clock = {"t": 0.0}
+    seen: dict[str, float] = {}
+
+    def refused_quickly(client, serial, *, cas_serial=None, startup_timeout, **kwargs):  # noqa: ANN001, ANN003
+        clock["t"] += 1.0  # a candidate that dies fast leaves budget for the command port
+        return _FakeLiveStream(
+            chunks=[],
+            then=EzvizApiError("CAS get-encryption response is missing Session"),
+        ), SimpleNamespace(capture_result={"packets_yielded": 0})
+
+    def command_port(client, serial, *, media_key, timeout):  # noqa: ANN001, ANN003
+        seen["timeout"] = timeout
+        raise PyEzvizError("[Errno 104] Connection reset by peer")
+
+    cloud = _FakeCloud()
+    session = LanSession(
+        client=object(),
+        serial="BK2099082-BK2096757",
+        cloud=cloud,  # type: ignore[arg-type]
+        ffmpeg_path="ffmpeg",
+        first_video_timeout=25.0,
+        connection_id=1,
+        media_key="key",
+        open_live=refused_quickly,
+        open_command_port=command_port,
+        monotonic=lambda: clock["t"],
+    )
+    session.run(_Sink())
+
+    assert seen["timeout"] == pytest.approx(LAN_PHASE_BUDGET - 3.0)
+    assert cloud.ran.is_set()
 
 
 def _refusing_then_working_factory(calls: list, chunks: list[bytes] | None) -> object:

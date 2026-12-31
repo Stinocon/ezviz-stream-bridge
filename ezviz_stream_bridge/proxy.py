@@ -46,11 +46,16 @@ from urllib.parse import parse_qs, urlparse
 from pyezvizapi.client import EzvizClient
 from pyezvizapi.exceptions import PyEzvizError
 
-from . import __version__
+from . import __version__, parameter_cache
 from .hub import StreamHub, Subscription
 from .lan import LanSession
 from .log import configure_logging, level_for
-from .session import DEFAULT_AUDIO_WINDOW, DEFAULT_FIRST_VIDEO_TIMEOUT, CloudSession
+from .session import (
+    DEFAULT_AUDIO_WINDOW,
+    DEFAULT_FIRST_VIDEO_TIMEOUT,
+    CloudSession,
+    CodecInitializationError,
+)
 from .token import (
     SESSION_REJECTED_EXIT,
     read_token_file,
@@ -130,6 +135,7 @@ class ProxyServer(ThreadingHTTPServer):
         audio_window: float = DEFAULT_AUDIO_WINDOW,
         media_key: str | None = None,
         prefer_lan: bool = False,
+        verification_code_in_use: bool = False,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -143,6 +149,9 @@ class ProxyServer(ThreadingHTTPServer):
         self.audio_window = audio_window
         self.media_key = media_key
         self.prefer_lan = prefer_lan
+        # Whether the media key the proxy holds was typed into the camera's options as its
+        # verification code: the command-port login wants that code, not the cloud's key.
+        self.verification_code_in_use = verification_code_in_use
         self._now = monotonic
         self._sleep = sleep
         self._started_at = monotonic()
@@ -202,6 +211,7 @@ class ProxyServer(ThreadingHTTPServer):
                 # password, present only where `decrypt_encrypted_video` fetched
                 # and kept one.
                 media_key=self.media_key,
+                verification_code_in_use=self.verification_code_in_use,
             )
         else:
             session = cloud
@@ -535,7 +545,25 @@ def _on_cloud_error(server: ProxyServer, conn_id: int, err: PyEzvizError) -> str
     stream after it would fail the same way, and the fix is a login this process cannot do --
     it was deliberately given the token and not the password. So it steps aside, and the
     supervisor renews the session and starts it again.
+
+    A stream the bridge could not open for lack of parameter sets (a mid-GOP join of a camera
+    that sends its sets rarely, or never) is the other one: the camera has already been woken
+    once for nothing, and the consumer's reconnect loop would wake it again immediately. It is
+    held back exactly like a sleeping camera, so a camera that cannot be served now costs one
+    wake-up per cooldown instead of one per minute (219 sessions in 7 h, measured on a CPD5
+    doorbell, 2026-12-31).
     """
+    if isinstance(err, CodecInitializationError):
+        server.start_cooldown()
+        _LOGGER.warning("[VTM]  conn=%d %s", conn_id, err)
+        if server.timeout_cooldown > 0:
+            _LOGGER.info(
+                "[VTM]  conn=%d the stream carried no usable parameter sets; the next "
+                "wake-up is held back for %.0fs",
+                conn_id,
+                _cooldown_duration(server.timeout_cooldown, server.wake_failures),
+            )
+        return "no parameter sets"
     if not session_rejected(err):
         _LOGGER.error("[VTM]  conn=%d %s", conn_id, err)
         return "error"
@@ -882,11 +910,28 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="JSON file of per-camera media keys, for serving a camera with Video Encryption on",
     )
     parser.add_argument(
+        "--parameter-cache-file",
+        type=Path,
+        default=None,
+        help=(
+            "JSON file the parameter sets each camera's stream opened with are kept in, so "
+            "a mid-GOP join after a restart is served without waiting for a keyframe again"
+        ),
+    )
+    parser.add_argument(
         "--prefer-lan",
         action="store_true",
         help=(
             "serve this camera from its own LAN stream first, with the cloud stream "
             "as the fallback"
+        ),
+    )
+    parser.add_argument(
+        "--verification-code-in-use",
+        action="store_true",
+        help=(
+            "the media key the proxy holds is the camera's verification code from the "
+            "options: the credential a command-port login wants"
         ),
     )
     return parser.parse_args(argv)
@@ -939,6 +984,9 @@ def main(argv: list[str] | None = None) -> int:
         _LOGGER.error("--path /status is reserved for the proxy's status endpoint.")
         return 1
 
+    if args.parameter_cache_file:
+        parameter_cache.use_file(args.parameter_cache_file)
+
     media_key = _load_media_key(args.media_key_file, args.serial) if args.media_key_file else None
     if args.media_key_file and media_key is None:
         _LOGGER.warning(
@@ -968,6 +1016,7 @@ def main(argv: list[str] | None = None) -> int:
             ffmpeg_stderr=args.log_ffmpeg_stderr,
             media_key=media_key,
             prefer_lan=args.prefer_lan,
+            verification_code_in_use=args.verification_code_in_use,
         )
     except OSError as err:
         _LOGGER.error("Could not bind proxy to %s:%d: %s", args.host, args.port, err)

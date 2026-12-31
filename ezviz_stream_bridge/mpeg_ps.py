@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .hevc import sets_problem, unit_problem
-from .rtp import H264, HEVC
+from .rtp import H264, HEVC, _detect_parameter_set
 
 _START = b"\x00\x00\x01"
 _PACK = 0xBA
@@ -28,6 +28,7 @@ _MAX_PARAMETER_SETS_PER_TYPE = 64
 _MAX_PARAMETER_SETS_BYTES = 1024 * 1024
 _PES_PACKET_LENGTH_MAX = 0xFFFF
 _HEVC_TYPES = {32: "vps", 33: "sps", 34: "pps"}
+_H264_PPS = 8
 
 # A pack header a session whose prefix carried none can still open a prelude with: the
 # same shape the parser reads off a camera's stream (SCR zeroed, the mux rate a real
@@ -98,6 +99,12 @@ class ProgramStreamInspector:
         self._usable: bool | None = None
         self._rejected = 0
         self._rejection: str | None = None
+        # H.264's sets live in the same three lists, with `_h264` naming the codec the
+        # stream turned out to carry. An H.264 PPS is not accepted on its own: 0x48 is
+        # also an HEVC filler-data unit, so it waits for the SPS that names it -- the
+        # same rule `rtp._detect_parameter_set` applies to a prefix.
+        self._h264 = False
+        self._h264_pending_pps: list[bytes] = []
 
     @property
     def rejected(self) -> int:
@@ -130,8 +137,16 @@ class ProgramStreamInspector:
 
     @property
     def complete(self) -> bool:
-        """True once a VPS, an SPS and a PPS that open a stream together have been seen."""
-        if not (self._pack_header and all(self._sets[name] for name in _HEVC_TYPES.values())):
+        """True once the sets that open a stream together have been seen.
+
+        HEVC needs a VPS, an SPS and a PPS whose references resolve; H.264 has no VPS
+        and no cross-reference to check here.
+        """
+        if not self._pack_header:
+            return False
+        if self._h264:
+            return bool(self._sets["sps"] and self._sets["pps"])
+        if not all(self._sets[name] for name in _HEVC_TYPES.values()):
             return False
         if self._usable is None:
             # Each unit already reads on its own; what is left is that the references resolve
@@ -149,6 +164,7 @@ class ProgramStreamInspector:
             tuple(self._sets["vps"]),
             tuple(self._sets["sps"]),
             tuple(self._sets["pps"]),
+            codec=H264 if self._h264 else HEVC,
         )
 
     def flush(self) -> ParameterSets | None:
@@ -237,31 +253,51 @@ class ProgramStreamInspector:
             del self._elementary[:second]
 
     def _inspect_nal(self, unit: bytes) -> None:
-        if (
-            len(unit) < 2
-            or unit[0] & 0x80
-            or unit[0] & 0x01
-            or unit[1] & 0x07 == 0
-        ):
+        if len(unit) < 2 or unit[0] & 0x80:
             return
-        kind = (unit[0] >> 1) & 0x3F
-        name = _HEVC_TYPES.get(kind)
-        if name and len(unit) <= _MAX_PARAMETER_SET:
-            problem = unit_problem(name, unit)
-            if problem is not None:
-                self._rejected += 1
-                if self._rejection is None:
-                    self._rejection = problem
+        if unit[0] & 0x01 == 0 and unit[1] & 0x07 != 0:
+            kind = (unit[0] >> 1) & 0x3F
+            name = _HEVC_TYPES.get(kind)
+            if name and len(unit) <= _MAX_PARAMETER_SET:
+                problem = unit_problem(name, unit)
+                if problem is not None:
+                    self._rejected += 1
+                    if self._rejection is None:
+                        self._rejection = problem
+                    return
+                self._keep(name, unit)
                 return
-            group = self._sets[name]
-            cached_size = sum(len(item) for values in self._sets.values() for item in values)
-            if (
-                unit not in group
-                and len(group) < _MAX_PARAMETER_SETS_PER_TYPE
-                and cached_size + len(unit) <= _MAX_PARAMETER_SETS_BYTES
-            ):
-                group.append(unit)
-                self._usable = None
+            # A unit the HEVC reading does not name falls through: an H.264 PPS (0x68)
+            # passes that reading without a name, and is still one.
+        # H.264 keeps its type in one byte and starts the sets with an odd byte (0x67 for
+        # an SPS, 0x68 for a PPS), which the HEVC reading above refuses. An SPS is named
+        # by the profile it carries; a PPS waits for one, because 0x48 is also an HEVC
+        # filler-data unit and a lone PPS cannot be told from it.
+        if len(unit) > _MAX_PARAMETER_SET:
+            return
+        if _detect_parameter_set(unit) == H264:
+            self._h264 = True
+            self._keep("sps", unit)
+            for pps in self._h264_pending_pps:
+                self._keep("pps", pps)
+            self._h264_pending_pps.clear()
+        elif unit[0] & 0x1F == _H264_PPS:
+            if self._h264:
+                self._keep("pps", unit)
+            elif len(self._h264_pending_pps) < _MAX_PARAMETER_SETS_PER_TYPE:
+                self._h264_pending_pps.append(unit)
+
+    def _keep(self, name: str, unit: bytes) -> None:
+        """Keep one readable unit in its group, within the cache's bounds."""
+        group = self._sets[name]
+        cached_size = sum(len(item) for values in self._sets.values() for item in values)
+        if (
+            unit not in group
+            and len(group) < _MAX_PARAMETER_SETS_PER_TYPE
+            and cached_size + len(unit) <= _MAX_PARAMETER_SETS_BYTES
+        ):
+            group.append(unit)
+            self._usable = None
 
 
 def _pes_payload_bounds(packet: bytes) -> tuple[int, int] | None:  # noqa: PLR2004 - PES field values are protocol constants

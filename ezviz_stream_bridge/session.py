@@ -98,12 +98,21 @@ class SessionConfigurationError(PyEzvizError):
 
 
 class CodecInitializationError(PyEzvizError):
-    """An RTP stream that sent media but never a readable parameter set to open it with.
+    """A stream that sent media but never a readable parameter set to open it with.
 
-    FFmpeg has no demuxer that reads RTP out of a pipe: without a named codec the session
-    cannot produce a single byte. Ending it lets the consumer reconnect with a fresh VTM
-    session that may open on a keyframe, instead of holding a silent HTTP response open.
+    For RTP there is no demuxer that reads it out of a pipe: without a named codec the
+    session cannot produce a single byte. For MPEG-PS the session can still hand FFmpeg
+    the stream, and it is FFmpeg's probe that ends without codec parameters (exit 234).
+    Either way ending it lets the consumer reconnect with a fresh VTM session that may
+    open on a keyframe, instead of holding a silent HTTP response open, and the proxy
+    holds the next wake-up back the same way it does for a sleeping camera.
     """
+
+
+# FFmpeg's exit code when its input probe ends without usable stream parameters: measured
+# on a CPD5 doorbell whose MPEG-PS stream carries its parameter sets rarely (`exit 234` at
+# 25.45 s after the first video, 219 times in 7 h on 2026-12-31, against 2 sessions served).
+_FFMPEG_PROBE_FAILED = 234
 
 
 # Per-read timeout on the VTM socket, matching the library's own default.
@@ -204,6 +213,15 @@ _PREFIX_PACKETS = 8
 # stays under the no-video budget and go2rtc's 30 s source timeout; the byte bound is a
 # safety limit for a sender that streams without ever reaching the deadline.
 _PARAMETER_SET_WAIT = 10.0
+# The same wait for an MPEG-PS join whose camera sent no parameter sets: FFmpeg's probe is
+# the thing that used to cover this window, and it ended at 25.45 s -- at the same instant
+# the sets arrived when they did at all (a CPD5 doorbell, 2026-12-31: two sessions served
+# in 7 h, both first byte at ~25.45 s after the first video; 219 ended `exit 234`). The
+# session's own inspector reads every packet through the pump, so it is the one place that
+# can wait with the real bound instead of racing the probe. 30 s: past the measured 25.45 s
+# arrival, short enough that a stream that never carries sets does not hold a session for
+# minutes; a longer wait has no evidence behind it.
+_PS_PARAMETER_SET_WAIT = 30.0
 _PARAMETER_SET_WAIT_BYTES = 4 * 1024 * 1024
 
 # HEVC's NAL header is two bytes, H.264's one: the sizes the decrypt trial tries, in this
@@ -384,6 +402,10 @@ class CloudSession:
         self._writer_error: Exception | None = None
         # Set once the unreadable-parameter-set warning has been logged for this session.
         self._warned_unreadable_sets = False
+        # Set when the MPEG-PS prefix carried no sets and neither the cache nor the
+        # handshake's head had any: `_read_prefix` then waits for the camera's keyframe
+        # instead of handing FFmpeg a probe with nothing to find.
+        self._ps_prefix_without_sets = False
         # One `_MediaSpan` per payload type that carried media. Recorded for every type, not only
         # the one being served: a window that turned out to be too short is corrected from this,
         # and the span is what a packet rate is measured from.
@@ -505,6 +527,11 @@ class CloudSession:
         if ffmpeg is not None and self.abort_reason == "finished":
             code = ffmpeg.returncode
             if code is not None and code not in _EXPECTED_FFMPEG_CODES:
+                if code == _FFMPEG_PROBE_FAILED:
+                    raise CodecInitializationError(
+                        f"FFmpeg exited with status {code}: its input probe ended without "
+                        "usable parameter sets for this stream"
+                    )
                 raise PyEzvizError(f"FFmpeg exited with status {code}")
 
     # -- internals ---------------------------------------------------------------
@@ -717,6 +744,15 @@ class CloudSession:
         plan = self._decide(prefix, warn=False)
         if _is_unreadable_rtp(plan):
             plan = self._wait_for_parameter_sets(plan, packets_iter)
+        elif (
+            plan.transport == "MPEG_PS"
+            and self._ps_prefix_without_sets
+            # An encrypted stream keeps its old path: the mid-stream decryption
+            # engagement is what serves it, and its sets read only through the key.
+            and not self._saw_encrypted
+            and not self._ps_key_refused
+        ):
+            plan = self._wait_for_ps_parameter_sets(plan, packets_iter)
         if plan.codec is not None:
             # Only for a payload the session depacketizes: an MPEG-PS session carries
             # whatever it carries, and making it wait for a second payload type would be a
@@ -796,6 +832,79 @@ class CloudSession:
                 "session that may open on a keyframe"
             )
         return final
+
+    def _wait_for_ps_parameter_sets(
+        self, plan: _PayloadPlan, packets_iter: Iterator[Any]
+    ) -> _PayloadPlan:
+        """Read on for the parameter sets a mid-GOP MPEG-PS join arrived without.
+
+        The RTP path has waited since 0.5.3; on MPEG-PS the wait was FFmpeg's own probe,
+        which gave up at 25.45 s -- the same moment the camera's keyframe tended to arrive
+        (a CPD5 doorbell: served twice in 7 h, both at ~25.45 s, 219 times `exit 234`).
+        Reading here is the same idea applied to the transport where the probe lost the
+        race: the session's own inspector reads every packet anyway, so it is the place
+        that can wait for the sets and hand FFmpeg the stream from before them -- once
+        they are in the packets, the probe has nothing left to look for. They are cached
+        (and persisted) the moment they arrive, which is what turns the next join into an
+        instant one. No sets within the window is an explicit error naming the packet
+        count, so the consumer gets a straight answer instead of silently getting nothing.
+        """
+        packets = list(plan.packets)
+        buffered = sum(len(body) for body in packets)
+        inspector = ProgramStreamInspector()
+        for body in packets:
+            sets = inspector.feed(body)
+            if sets is not None:
+                return self._ps_plan_with_sets(plan, packets, sets)
+        deadline = self._now() + _PS_PARAMETER_SET_WAIT
+        try:
+            while (
+                not self._cancel.is_set()
+                and self._now() < deadline
+                and buffered < _PARAMETER_SET_WAIT_BYTES
+            ):
+                packet = next(packets_iter)
+                body = self._accept(packet)
+                if not body:
+                    continue
+                packets.append(body)
+                buffered += len(body)
+                sets = inspector.feed(body)
+                if sets is not None:
+                    return self._ps_plan_with_sets(plan, packets, sets)
+        except StopIteration:
+            pass
+        except Exception:
+            # As in the RTP wait: a shut-down socket is how abort() stops this read.
+            if not self._cancel.is_set():
+                raise
+        if self._cancel.is_set():
+            return plan
+        raise CodecInitializationError(
+            f"{self._label()}the camera sent {len(packets)} MPEG-PS packets without a "
+            "readable H.264 or HEVC parameter set, and no earlier session or handshake "
+            "supplied one; FFmpeg cannot open an MPEG-PS stream without them. Enable "
+            "decrypt_encrypted_video with the camera's verification_code if Video "
+            "Encryption is on, or reconnect for a fresh session that may open on a keyframe"
+        )
+
+    def _ps_plan_with_sets(
+        self, plan: _PayloadPlan, packets: list[bytes], sets: PsParameterSets
+    ) -> _PayloadPlan:
+        """Take the sets the next keyframe just carried: cache them, and let FFmpeg in.
+
+        No prelude is written ahead of the packets: the sets are in them (they arrived in
+        the buffered keyframe), so FFmpeg sees them from the first packet it probes.
+        """
+        self._remember_ps_parameter_sets(sets)
+        _LOGGER.info(
+            "[FFmpeg] %sthe stream carried its %s parameter sets after %d MPEG-PS "
+            "packets; opening the join on them",
+            self._label(),
+            sets.codec,
+            len(packets),
+        )
+        return replace(plan, packets=tuple(packets))
 
     def _with_audio(self, plan: _PayloadPlan, packets_iter: Iterator[Any]) -> _PayloadPlan:
         """Read on until the camera's audio shows up, or the window closes.
@@ -1218,6 +1327,11 @@ class CloudSession:
                     packets,
                     container_prelude=prelude,
                 )
+        # No sets in the prefix, none cached, none in the handshake: the join has nothing
+        # to open on, when the prefix really was video -- the wait `_read_prefix` then
+        # does reads for the camera's next keyframe rather than letting FFmpeg's probe
+        # be the one that guesses.
+        self._ps_prefix_without_sets = inspector.video_stream_id is not None
         return _PayloadPlan("MPEG_PS", _MPEG_PS_DEMUXER, None, None, packets)
 
     def _remember_parameter_sets(

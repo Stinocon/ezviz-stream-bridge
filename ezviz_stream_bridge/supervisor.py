@@ -100,6 +100,9 @@ class _Proxy:
 MEDIA_KEYS_NAME = "ezviz_media_keys.json"
 MEDIA_KEY_GUARD_NAME = "ezviz_cloud_key_attempts.json"
 MQTT_CREDENTIALS_NAME = "mqtt_credentials.json"
+# The parameter sets each camera's stream opened with, so a proxy restart does not start
+# cold: a mid-GOP join is served from them instead of waiting for a keyframe again.
+PARAMETER_SETS_NAME = "ezviz_parameter_sets.json"
 # The serials the telemetry last discovered, so a camera removed from the options
 # has its Home Assistant entities retired on the next start.
 PUBLISHED_SERIALS_NAME = "ezviz_published_serials.json"
@@ -138,6 +141,7 @@ class Supervisor:
         )
         self._mqtt_credentials = beside / MQTT_CREDENTIALS_NAME
         self._published_serials = beside / PUBLISHED_SERIALS_NAME
+        self._parameter_sets = beside / PARAMETER_SETS_NAME
 
     def run(self) -> int:
         """Supervise until a signal asks for shutdown. Returns a process exit code."""
@@ -409,6 +413,10 @@ class Supervisor:
             str(self._tokens.path),
             "--region",
             self._config.region,
+            # Kept beside the token, like every other writable the bridge owns; the proxy
+            # loads it at start and writes it whenever a session learns the sets.
+            "--parameter-cache-file",
+            str(self._parameter_sets),
             # The proxy logs the whole connection lifecycle, and at debug it also logs
             # the consumer's request headers -- the only extra identity the bridge can
             # offer. Without this the configured log level stopped at the supervisor.
@@ -439,6 +447,11 @@ class Supervisor:
             # A per-camera choice: the flag follows the camera whose entry asked for
             # it, and a camera without it never sees the flag.
             command += ["--prefer-lan"]
+            if camera.verification_code:
+                # Presence only -- the code stays in the media-key file, off the command
+                # line like every other credential; the proxy logs that its command-port
+                # login uses the verification code.
+                command += ["--verification-code-in-use"]
         return command
 
     def _telemetry_command(self) -> list[str]:

@@ -44,6 +44,20 @@ _LOGGER = logging.getLogger(__name__)
 # rather than becoming an error about a number the user never chose.
 DEFAULT_LAN_BUDGET = DEFAULT_FIRST_VIDEO_TIMEOUT
 
+# How long the WHOLE LAN phase may take: every LAN candidate a camera has (its own serial,
+# the kit's halves, the command port) draws from this one deadline, instead of each getting
+# a full `first_video_timeout`. Measured on a CPD5 doorbell kit (2026-12-31): a kit serial
+# plus two halves plus the command port, each with its own 25 s, put the cloud fallback at
+# 29-35 s after the consumer connected -- past the 30 s go2rtc gives a source that has not
+# produced anything, so the fallback could never serve the consumer whose request paid for
+# it and the camera looped (219 sessions in 7 h, 1 served). The arithmetic for the bound:
+# go2rtc abandons a silent source at 30 s; a cloud fallback needs its handshake (~0.7 s
+# measured) plus FFmpeg's 25.45 s probe to reach a first byte, so at most ~3.8 s is left to
+# spend on LAN and still leave the cloud path reachable within the same consumer.
+# Every camera that works over its LAN stream starts with a keyframe and answers quickly;
+# a slower LAN answer would arrive after the consumer was gone anyway.
+LAN_PHASE_BUDGET = 3.5
+
 
 class _LanUnavailableError(Exception):
     """The camera's LAN stream could not be established; the cloud session takes over.
@@ -141,6 +155,12 @@ def _open_command_port_stream(
     camera that does not is no worse off than the fallback it reaches next.
     """
     endpoint = _command_port_endpoint_from_client(client, serial)
+    _LOGGER.info(
+        "[LAN]  the command port of %s is at %s:%d, username admin",
+        serial,
+        endpoint.host,
+        endpoint.command_port,
+    )
     return open_hcnetsdk_command_port_generated_multi_socket_stream(
         endpoint,
         hcnetsdk_command_port_native_lan_live_view_plan(),
@@ -192,6 +212,7 @@ class LanSession:
         connection_id: int | None = None,
         on_event: Callable[[str, float], None] | None = None,
         media_key: str | None = None,
+        verification_code_in_use: bool = False,
         open_live: Callable[..., tuple[Any, Any]] | None = None,
         open_command_port: Callable[..., Any] | None = None,
         copy_to_output: Callable[..., None] | None = None,
@@ -209,6 +230,10 @@ class LanSession:
         # with. None skips that attempt: without it there is nothing to log in
         # with, and the cloud session is the honest next step.
         self._media_key = media_key
+        # Whether that stored key is the camera's verification code from the options: the
+        # command-port login wants that code, and a cloud-fetched media key is not
+        # guaranteed to be it.
+        self._verification_code_in_use = verification_code_in_use
         self._open_live = open_live or _open_live_stream
         self._open_command_port = open_command_port or _open_command_port_stream
         self._copy_to_output = copy_to_output or copy_local_stream_to_mpegts
@@ -274,10 +299,26 @@ class LanSession:
             self._refresh_packet_count()
 
     def _run_lan(self, output: BinaryIO) -> None:
-        """Pump the camera's own MPEG-TS to the shared output, trying its serials."""
+        """Pump the camera's own MPEG-TS to the shared output, trying its serials.
+
+        Every candidate draws from one deadline (`_lan_phase_budget`): a refusal that
+        burned the budget ends the LAN phase instead of handing the next candidate a
+        fresh one, so the cloud fallback still opens inside the consumer's window.
+        """
         candidates = self._cas_candidates()
+        deadline = self._now() + self._lan_phase_budget()
         failure: _LanUnavailableError | None = None
         for index, cas_serial in enumerate(candidates):
+            remaining = deadline - self._now()
+            if remaining <= 0:
+                _LOGGER.info(
+                    "[LAN]  conn=%s the LAN phase spent its %.1fs budget; falling back "
+                    "to the cloud without trying serial %r",
+                    self._connection_id,
+                    self._lan_phase_budget(),
+                    cas_serial,
+                )
+                break
             if index:
                 _LOGGER.info(
                     "[LAN]  conn=%s the camera's LAN stream was refused under the "
@@ -292,7 +333,7 @@ class LanSession:
                     self._serial,
                     cas_serial=cas_serial,
                     ffmpeg_path=self._ffmpeg_path,
-                    startup_timeout=self._budget(),
+                    startup_timeout=remaining,
                     close_timeout=self._close_timeout,
                 )
             except Exception as err:
@@ -330,8 +371,11 @@ class LanSession:
             failure = _LanUnavailableError(PyEzvizError("no LAN serial was tried"))
         if self._media_key is None:
             raise failure
+        remaining = deadline - self._now()
+        if remaining <= 0:
+            raise failure
         try:
-            self._run_command_port(output)
+            self._run_command_port(output, timeout=remaining)
             return
         except _LanUnavailableError as err:
             _LOGGER.info(
@@ -342,21 +386,34 @@ class LanSession:
             failure = err
         raise failure
 
-    def _run_command_port(self, output: BinaryIO) -> None:
+    def _run_command_port(self, output: BinaryIO, *, timeout: float) -> None:
         """Serve the camera's port-8000 HCNetSDK preview to the shared output."""
-        stream = self._open_command_port(
-            self._client,
-            self._serial,
-            media_key=self._media_key,
-            timeout=self._budget(),
+        _LOGGER.info(
+            "[LAN]  conn=%s trying the HCNetSDK command port (%.1fs of the LAN budget left), "
+            "logging in with %s",
+            self._connection_id,
+            timeout,
+            "the verification code from the add-on options"
+            if self._verification_code_in_use
+            else "the stored media key (the camera's verification_code is not configured: "
+            "set it if the login is refused)",
         )
-        with self._lock:
-            if self._abort_reason is not None:
-                stream.close()
-                return
-            self._stream = stream
         counting = _CountingOutput(self, output)
         try:
+            # The login runs inside the copy for most failures, but a refusal at the
+            # open itself -- a socket reset before any media, the CPD5's case -- is
+            # the same "this LAN path cannot serve" answer and is wrapped the same.
+            stream = self._open_command_port(
+                self._client,
+                self._serial,
+                media_key=self._media_key,
+                timeout=timeout,
+            )
+            with self._lock:
+                if self._abort_reason is not None:
+                    stream.close()
+                    return
+                self._stream = stream
             # Unbounded on purpose: this is a live session, and the bounds the
             # capture path offers are the clip's. It ends when the camera ends
             # the stream, or when abort closes it.
@@ -445,6 +502,10 @@ class LanSession:
             return DEFAULT_LAN_BUDGET
         return self._first_video_timeout
 
+    def _lan_phase_budget(self) -> float:
+        """The single deadline the LAN phase shares; see `LAN_PHASE_BUDGET`."""
+        return min(self._budget(), LAN_PHASE_BUDGET)
+
     def _record_first_video(self) -> None:
         """The camera's stream is flowing through the remux: the first MPEG-TS chunk."""
         elapsed = self._now() - self._started
@@ -476,4 +537,4 @@ class LanSession:
             self._own_metrics.video_packets = packets
 
 
-__all__ = ["DEFAULT_LAN_BUDGET", "LanSession"]
+__all__ = ["DEFAULT_LAN_BUDGET", "LAN_PHASE_BUDGET", "LanSession"]

@@ -791,8 +791,12 @@ def test_mpeg_ps_sets_that_do_not_read_are_named_and_never_cached(
     thread, errors = run_in_thread(second, sink)
     thread.join(timeout=TEARDOWN_LIMIT)
 
-    assert errors == []
-    assert bytes(sink.data) == joined
+    # Since 0.5.4 a join that carries no sets of its own (the cache is deliberately cold
+    # here) is refused once the wait for a keyframe ends, naming the packet count, instead
+    # of being handed to FFmpeg to produce nothing.
+    assert len(errors) == 1
+    assert isinstance(errors[0], session_module.CodecInitializationError)
+    assert bytes(sink.data) == b""
 
 
 def test_mpeg_ps_readable_sets_later_in_the_stream_still_warm_the_cache(
@@ -819,6 +823,74 @@ def test_mpeg_ps_readable_sets_later_in_the_stream_still_warm_the_cache(
     cached = parameter_cache.cached_ps("PS1111111")
     assert cached is not None and cached.complete
     assert not any("do not read" in r.getMessage() for r in caplog.records)
+
+
+def _ps_pes(annexb: bytes) -> bytes:
+    return (
+        b"\x00\x00\x01\xe0" + (len(annexb) + 3).to_bytes(2, "big") + b"\x80\x00\x00" + annexb
+    )
+
+
+H264_PPS = b"\x68\xee\x31\x12"
+
+
+def test_an_h264_ps_join_waits_for_the_keyframe_and_caches_its_sets(
+    vtm, fake_ffmpeg
+) -> None:
+    """The CPD5 case: a mid-GOP MPEG-PS join with no sets reads on for the keyframe.
+
+    FFmpeg's probe used to be the only wait, and it lost the race at ~25.45 s. The session
+    reads for the sets itself now: the join is served from the keyframe that carries them,
+    and they are cached for every later join.
+    """
+    pack = bytes.fromhex("000001ba2100010001c33367")
+    slices = b"\x00\x00\x01\x41\x9a\x22\x33\x44"
+    keyframe = b"".join(
+        b"\x00\x00\x01" + unit
+        for unit in (SPS_PAYLOAD, H264_PPS, b"\x65\x88\x84\x27")
+    )
+    vtm(
+        [video(pack + _ps_pes(slices)), video(pack + _ps_pes(keyframe))],
+        silent_after=False,
+    )
+    session = CloudSession(object(), "HH1234567", ffmpeg_path=fake_ffmpeg, first_video_timeout=0)
+    sink = Sink()
+    thread, errors = run_in_thread(session, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert errors == []
+    cached = parameter_cache.cached_ps("HH1234567")
+    assert cached is not None
+    assert cached.codec == H264
+    assert cached.sps and cached.pps
+    assert SPS_PAYLOAD in sink.data
+
+
+def test_an_mpeg_ps_join_with_no_sets_at_all_is_refused_with_its_packet_count(
+    vtm, fake_ffmpeg
+) -> None:
+    """A stream that never carries its sets ends with a clear error, not a silent 25 s.
+
+    That is what FFmpeg's probe used to do for it: exit 234, after the camera had been
+    woken and the cloud session held. The session says so itself, and the proxy holds the
+    next wake-up back.
+    """
+    pack = bytes.fromhex("000001ba2100010001c33367")
+    slices = b"\x00\x00\x01\x41\x9a\x22\x33\x44"
+    vtm(
+        [video(pack + _ps_pes(slices)), video(pack + _ps_pes(slices))],
+        silent_after=False,
+    )
+    session = CloudSession(object(), "HH7654321", ffmpeg_path=fake_ffmpeg, first_video_timeout=0)
+    sink = Sink()
+    thread, errors = run_in_thread(session, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert len(errors) == 1
+    assert isinstance(errors[0], session_module.CodecInitializationError)
+    assert "MPEG-PS packets" in str(errors[0])
+    assert bytes(sink.data) == b""
+    assert parameter_cache.cached_ps("HH7654321") is None
 
 
 def test_classify_payload_recognises_mpeg_ps_at_any_offset() -> None:
