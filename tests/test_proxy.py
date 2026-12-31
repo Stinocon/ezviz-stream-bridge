@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 from pyezvizapi.exceptions import EzvizAuthTokenExpired, PyEzvizError
 
-from ezviz_stream_bridge import __version__
+from ezviz_stream_bridge import __version__, parameter_cache
 from ezviz_stream_bridge import proxy as proxy_module
 from ezviz_stream_bridge.lan import LanSession
 from ezviz_stream_bridge.proxy import PEER_POLL_INTERVAL, ProxyServer, _parse_args, watch_peer
@@ -234,6 +234,22 @@ def test_consecutive_failures_double_the_cooldown_up_to_the_cap() -> None:
     assert server.wake_failures == 6
     assert server.cooldown_remaining == 300.0
     server.server_close()
+
+
+def test_the_cache_log_names_a_warm_cache_and_a_cold_one(tmp_path, caplog) -> None:
+    """A persisted cache makes 'starts cold' false; the startup line has to tell them apart."""
+    parameter_cache.clear()
+    parameter_cache.use_file(tmp_path / "ezviz_parameter_sets.json")
+    with caplog.at_level(logging.INFO):
+        proxy_module._log_parameter_cache_state("BB1234567")
+        assert "starts cold" in caplog.text
+
+        parameter_cache.remember("BB1234567", "h264", 96, b"\x00\x00\x00\x01\x67")
+        caplog.clear()
+        proxy_module._log_parameter_cache_state("BB1234567")
+        assert "are loaded" in caplog.text
+        assert "starts cold" not in caplog.text
+    parameter_cache.clear()
 
 
 def test_no_video_arms_the_cooldown_like_a_camera_timeout() -> None:

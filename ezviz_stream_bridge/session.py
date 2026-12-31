@@ -1299,9 +1299,10 @@ class CloudSession:
             prelude = make_ps_prelude(cached_ps)
             if prelude:
                 _LOGGER.info(
-                    "[FFmpeg] %sMPEG-PS joined mid-GOP; prepending cached HEVC "
-                    "VPS/SPS/PPS from an earlier session",
+                    "[FFmpeg] %sMPEG-PS joined mid-GOP; prepending cached %s parameter "
+                    "sets from an earlier session",
                     self._label(),
+                    cached_ps.codec,
                 )
                 return _PayloadPlan(
                     "MPEG_PS",

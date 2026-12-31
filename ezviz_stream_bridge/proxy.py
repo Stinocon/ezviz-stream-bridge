@@ -973,6 +973,27 @@ def _stop_serving(server: ProxyServer) -> None:
     threading.Thread(target=server.shutdown, name="proxy-stop", daemon=True).start()
 
 
+def _log_parameter_cache_state(serial: str) -> None:
+    """Say whether the cache handed this proxy sets, or starts cold.
+
+    A restart used to be the one moment the cache was empty; since the cache is persisted
+    (`--parameter-cache-file`, 0.5.4) the file decides, and calling a warm file cold would
+    send the next diagnosis the wrong way.
+    """
+    if parameter_cache.cached(serial) is not None or parameter_cache.cached_ps(serial) is not None:
+        _LOGGER.info(
+            "Parameter-set cache: the sets an earlier session stored are loaded; "
+            "a mid-GOP join opens on them."
+        )
+        return
+    # Said once at start-up because a cold start is the one moment there is nothing to hand
+    # a join that starts mid-GOP before any session has opened the stream.
+    _LOGGER.info(
+        "Parameter-set cache starts cold: a mid-GOP join may produce no video until a "
+        "session opens the stream with its own parameter sets."
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     """Serve one camera's stream until terminated. Returns a process exit code."""
     args = _parse_args(argv)
@@ -1034,13 +1055,7 @@ def main(argv: list[str] | None = None) -> int:
             "This camera is served from its own LAN stream first, with the cloud "
             "stream as the fallback."
         )
-    # Said once at start-up because a restart is the one moment the cache is empty: a join
-    # that starts mid-GOP before any session has opened the stream has no parameter sets to
-    # be handed, and its consumer sees nothing until the next keyframe-bearing session.
-    _LOGGER.info(
-        "Parameter-set cache starts cold: a mid-GOP join may produce no video until a "
-        "session opens the stream with its own parameter sets."
-    )
+    _log_parameter_cache_state(args.serial)
     # s6 stops the add-on with SIGTERM. Without a handler the default disposition kills
     # the process where it stands -- no close lines, no drain, and the supervisor's
     # 10-second grace never engages -- so the signal is routed into the same clean stop

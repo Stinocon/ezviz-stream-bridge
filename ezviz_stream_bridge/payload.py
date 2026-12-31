@@ -272,7 +272,7 @@ class _PayloadPlan:
     # has none of its own. Empty on every session whose prefix carries them (the stream is
     # already open) and on every join against a cold cache: there is nothing to hand over.
     parameter_prelude: bytes = b""
-    # An MPEG-PS pack and timestamped video PES carrying cached HEVC parameter sets.
+    # An MPEG-PS pack and timestamped video PES carrying cached parameter sets.
     container_prelude: bytes = b""
     # An MPEG-PS join whose parameter sets the session cannot wait for (an encrypted or
     # key-refused stream: the sets read only through a decryptor, mid-stream): FFmpeg's
