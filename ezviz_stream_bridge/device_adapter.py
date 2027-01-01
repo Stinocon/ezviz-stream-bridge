@@ -124,7 +124,7 @@ class CloudCameras:
         """
         self._devices[serial] = dict(device)
         try:
-            return camera_status(
+            status = camera_status(
                 self._client, serial, dict(device), refresh=True, latest_alarm=None
             )
         except Exception as err:  # noqa: BLE001
@@ -132,6 +132,18 @@ class CloudCameras:
                 raise
             _LOGGER.warning("Camera %s: its status could not be read (%s).", serial, err)
             return None
+        if status is not None and not isinstance(status, dict):
+            # The cloud's answer is untrusted input like any other: a truncated
+            # or hostile payload that is not a mapping would crash the telemetry
+            # model's .get() calls downstream. A non-mapping is this camera's
+            # failed read, same as the warning above -- not a failed pass.
+            _LOGGER.warning(
+                "Camera %s: the cloud's status answer was not a mapping; treating "
+                "this camera as unreadable.",
+                serial,
+            )
+            return None
+        return status
 
     def _warn_missing(self, serial: str) -> None:
         if serial in self._missing_warned:

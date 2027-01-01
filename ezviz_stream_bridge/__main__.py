@@ -11,10 +11,10 @@ from pyezvizapi.client import EzvizClient
 
 from . import __version__
 from .config import (
-    DEFAULT_REGION,
     BridgeConfig,
     CameraConfigError,
     ConfigError,
+    checked_region,
     load_options,
 )
 from .devices import list_account_cameras
@@ -138,7 +138,13 @@ def _client_for_listing(options: dict[str, Any], token_file: Path) -> EzvizClien
     for accounts whose two-factor prompt blocks a new login. Only if there is no usable
     token does it fall back to the configured credentials.
     """
-    region = str(options.get("region") or "").strip() or DEFAULT_REGION
+    try:
+        # The same gate the add-on configuration applies (CFG-03), so the hint
+        # never logs in against a region the configuration would refuse.
+        region = checked_region(options)
+    except ConfigError as err:
+        _LOGGER.error("%s", err)
+        return None
 
     token = read_token_file(token_file)
     if token is not None:

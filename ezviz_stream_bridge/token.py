@@ -16,13 +16,14 @@ what brings it back through `ensure()` instead of leaving it serving failures.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from itertools import count
 from pathlib import Path
 from typing import Any
@@ -36,10 +37,20 @@ from pyezvizapi.exceptions import (
     PyEzvizError,
 )
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - the add-on runs on Linux, which has flock
+    fcntl = None  # type: ignore[assignment]
+
 _LOGGER = logging.getLogger(__name__)
 
 # One number per write, so concurrent writers never share a temporary name.
 _WRITE_COUNTER = count()
+
+# Paths whose permission warning has already been logged this run, so a file
+# read on every proxy start warns once rather than once per read.
+_WARNED_PERMISSIONS: set[Path] = set()
+_PERMISSIONS_LOCK = threading.Lock()
 
 # The installation identity pyezvizapi validates: 32 lowercase hexadecimal
 # characters. Anything else must travel as None, never as a broken argument.
@@ -66,6 +77,39 @@ def stored_feature_code(token: Mapping[str, Any]) -> str | None:
     if _FEATURE_CODE_SHAPE.fullmatch(code):
         return code
     return None
+
+
+def warn_if_not_owner_only(path: Path) -> None:
+    """Warn once per path when a credential file is readable by other users.
+
+    Every credential here is written owner-only, so a file that reads back with
+    group/other bits set was loosened by hand, by a restore, or by a copy -- and
+    a session token or media key readable by every local user is a credential
+    leak with no log line explaining it. The check runs on the read side because
+    that is where every door passes; it warns rather than refuses, because the
+    read itself is not the leak and refusing would brick a start-up over a
+    permission bit. Once warned, a path that reads back owner-only again is
+    forgotten, so a later regression warns anew.
+    """
+    try:
+        mode = path.stat().st_mode
+    except OSError:
+        return
+    if mode & 0o077 == 0:
+        with _PERMISSIONS_LOCK:
+            _WARNED_PERMISSIONS.discard(path)
+        return
+    with _PERMISSIONS_LOCK:
+        if path in _WARNED_PERMISSIONS:
+            return
+        _WARNED_PERMISSIONS.add(path)
+    _LOGGER.warning(
+        "Credential file %s is readable by other users (mode %04o): credential "
+        "files must stay owner-only -- chmod 600 %s.",
+        path,
+        mode & 0o7777,
+        path,
+    )
 
 
 def write_owner_only(path: Path, text: str) -> None:
@@ -106,6 +150,77 @@ def write_owner_only(path: Path, text: str) -> None:
         raise
     os.chmod(temporary, 0o600)
     temporary.replace(path)
+    # fsync the parent directory so the rename itself survives a power loss:
+    # without it the data is durable but the directory entry may not be, and
+    # the next start would read the previous file -- or none -- back.
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+@contextlib.contextmanager
+def interprocess_lock(path: Path) -> Iterator[None]:
+    """An flock around one credential file's writers, across processes.
+
+    The supervisor and the telemetry process both write the session token, and
+    their threading locks cannot see each other: a renewal that read the file
+    before the other process wrote it would overwrite the newer session with
+    its own older-chain one, and a rotated refresh session makes the clobbered
+    chain useless. The lock file sits beside the credential, owner-only, opens
+    with O_NOFOLLOW so a planted symlink fails the open instead of being
+    written through, and carries nothing. On a platform without flock the
+    per-process locks remain, which is what the code had before this existed.
+    """
+    if fcntl is None:
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    descriptor = os.open(
+        lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600
+    )
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+
+def store_renewal(path: Path, token: Mapping[str, Any], base_session_id: Any) -> bool:
+    """Store a renewed session only while the file still holds the one it renews.
+
+    Returns True when the write happened. Two processes renew the same stored
+    session -- the supervisor's token check and the telemetry push worker --
+    and refresh sessions can rotate, so the writer that lands second must not
+    overwrite the first's newer session with its own older-chain one. Under the
+    interprocess lock the file is re-read: the write happens only when the
+    session on disk is still the base this renewal descends from. When the file
+    already holds the renewed session the write is a no-op; when it holds a
+    different session somebody else stored a newer one in between and this
+    renewal is dropped, with the log saying so. A fresh login does not come
+    through here: its session supersedes whatever the file holds, and it writes
+    unconditionally under the same lock.
+    """
+    session_id = token.get("session_id")
+    with interprocess_lock(path):
+        stored = read_token_file(path)
+        disk_session = stored.get("session_id") if stored is not None else None
+        if session_id is not None and disk_session == session_id:
+            _LOGGER.debug("Renewed EZVIZ session already stored in %s.", path)
+            return False
+        if disk_session != base_session_id:
+            _LOGGER.info(
+                "Not storing a renewed EZVIZ session over %s: the file no longer "
+                "holds the session this renewal descends from (it was replaced or "
+                "removed in the meantime), and the session it holds now wins.",
+                path,
+            )
+            return False
+        write_owner_only(path, json.dumps(dict(token)))
+        return True
 
 
 def read_token_file(path: Path) -> dict[str, Any] | None:
@@ -115,6 +230,7 @@ def read_token_file(path: Path) -> dict[str, Any] | None:
     its client without a password), so the "what counts as a usable token" rule lives
     in one place.
     """
+    warn_if_not_owner_only(path)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -193,9 +309,11 @@ def _login_action_required(err: EzvizLoginError) -> UserActionRequiredError | No
         )
     # Everything else the 2.x login table names is the user's to fix -- a
     # terminal limit, a region not selected, a clock correction, a verification
-    # attempt limit -- and retrying spends the logins EZVIZ rate-limits.
+    # attempt limit -- and retrying spends the logins EZVIZ rate-limits. The
+    # reason travels, not the library's display sentence: the sentence can
+    # change between releases and can echo account data into the log.
     return UserActionRequiredError(
-        f"the EZVIZ cloud refused the login ({reason}): {err}. Fix what it "
+        f"the EZVIZ cloud refused the login ({reason}). Fix what it "
         "describes and restart the add-on."
     )
 
@@ -311,8 +429,9 @@ class TokenStore:
         self._mfa_code = mfa_code
         self._now = monotonic
         self._checked_at: float | None = None
-        # One writer per process is the design (only the supervisor writes), but the lock
-        # makes the unlink/open/replace sequence airtight even if that ever changes.
+        # The threading lock makes this process's own write sequence airtight;
+        # the interprocess lock in interprocess_lock() is what the telemetry
+        # process's writer respects too (M-5).
         self._write_lock = threading.Lock()
 
     @property
@@ -352,6 +471,7 @@ class TokenStore:
 
     def _load(self) -> dict[str, Any] | None:
         """Return the stored token, or None when there is nothing usable."""
+        warn_if_not_owner_only(self._path)
         try:
             data = json.loads(self._path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -446,8 +566,11 @@ class TokenStore:
             return
         if renewed.get("session_id") == stored.get("session_id"):
             return
-        self._write(renewed)
-        _LOGGER.info("EZVIZ renewed the session during the token check: stored the new one.")
+        # A renewal, not a login: it may be stored only while the file still
+        # holds the session it renews -- the push worker may have landed its
+        # own renewal of the same session in between (M-5).
+        if store_renewal(self._path, renewed, stored.get("session_id")):
+            _LOGGER.info("EZVIZ renewed the session during the token check: stored the new one.")
 
     def _login(self) -> None:
         """Log in with the configured credentials and store the new token."""
@@ -603,8 +726,14 @@ class TokenStore:
         return False
 
     def _write(self, token: dict[str, Any]) -> None:
-        """Write the token so a crash mid-write cannot leave a corrupt file."""
-        with self._write_lock:
+        """Write the token so a crash mid-write cannot leave a corrupt file.
+
+        A fresh login writes unconditionally -- its session supersedes whatever
+        the file holds -- but under the same interprocess lock the renewal
+        writers take, so the two never interleave their read-check-write
+        sequences.
+        """
+        with self._write_lock, interprocess_lock(self._path):
             self._write_locked(token)
 
     def _write_locked(self, token: dict[str, Any]) -> None:

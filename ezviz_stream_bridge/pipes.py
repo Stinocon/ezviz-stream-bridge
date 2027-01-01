@@ -251,6 +251,11 @@ class _Sinks:
     # than a decryptor object, because which decryptor runs is a session decision that
     # can change mid-stream, and the transform has to read it as it happens.
     video_transform: Callable[[bytes], bytes] | None = None
+    # ADTS bytes the depacketizer produced while the watchdog was giving the audio up:
+    # frames with no pipe left to go to. Counted here because the pipe's own `dropped`
+    # only ever sees bytes that reached it, and the session folds this number into the
+    # audio it reports as lost at close.
+    dropped_audio_bytes: int = 0
 
     def __post_init__(self) -> None:
         if self.audio is not None:
@@ -284,6 +289,12 @@ class _Sinks:
             if frames and pipe is not None:
                 pipe.write(frames)
                 self.audio_at = self.now()
+            elif frames:
+                # The watchdog dropped the reference while those bytes were being
+                # unpacked: frames with no pipe left to go to. They are counted rather
+                # than vanished, the same discipline the pipe's own `dropped` keeps --
+                # audio that never reached FFmpeg has to be a number the report can name.
+                self.dropped_audio_bytes += len(frames)
             return
         # A video packet is also the moment to try the audio pipe again: one comparison when
         # nothing is waiting, and it is what lets the audio sink do without a thread of its own.

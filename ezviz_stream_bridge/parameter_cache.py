@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from .mpeg_ps import ParameterSets as PsParameterSets
-from .token import write_owner_only
+from .token import interprocess_lock, write_owner_only
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -169,11 +169,28 @@ def _save_locked() -> None:
     laid over it, and the result replaces it in one `os.replace`, so a camera's write
     leaves every other camera's latest entry alone (and a serial a sibling wrote after
     this process loaded is never rolled back to the copy it holds in memory).
+
+    The whole read-merge-write runs under the interprocess lock: without it, two proxies
+    that read the file at the same moment and write one after the other still lose an
+    entry -- the second writer merges over the first's stale read. The lock file sits
+    beside the cache and carries nothing.
     """
     if _CACHE_FILE is None:
         return
     try:
-        existing = json.loads(_CACHE_FILE.read_text(encoding="utf-8"))
+        with interprocess_lock(_CACHE_FILE):
+            _save_merged(_CACHE_FILE)
+    except OSError as err:
+        # The lock file cannot be created either when the directory is
+        # unwritable: same contract as a failed write -- logged, not raised,
+        # and the dirty entries stay dirty for the next remember.
+        _LOGGER.warning("The parameter-set cache could not be written to %s (%s)", _CACHE_FILE, err)
+
+
+def _save_merged(path: Path) -> None:
+    """The read-merge-write itself; runs under the interprocess lock, caller's."""
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         existing = {}
     if not isinstance(existing, dict) or existing.get("v") != _CACHE_FORMAT_VERSION:
@@ -201,9 +218,9 @@ def _save_locked() -> None:
         # write_owner_only): a unique O_EXCL temporary name, so the per-camera proxy
         # processes that all write this shared file cannot collide on one fixed tmp
         # name mid-write, owner-only from the first byte, fsync before the rename.
-        write_owner_only(_CACHE_FILE, json.dumps(payload))
+        write_owner_only(path, json.dumps(payload))
     except OSError as err:
-        _LOGGER.warning("The parameter-set cache could not be written to %s (%s)", _CACHE_FILE, err)
+        _LOGGER.warning("The parameter-set cache could not be written to %s (%s)", path, err)
         return
     _DIRTY_RTP.clear()
     _DIRTY_PS.clear()

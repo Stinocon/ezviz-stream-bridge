@@ -14,15 +14,19 @@ puts the guard back the way it was: it is a hiccup, not a refusal, and the next 
 must be allowed to retry it.
 
 The keys are bearer credentials for the camera's video: the file is written owner-only
-from the first byte, and neither the keys nor the code are ever logged.
+from the first byte, and neither the keys nor the code are ever logged. They rest in
+plaintext because the decryptor needs the raw key bytes (CRYPTO-04) -- owner-only
+permissions and the add-on's backup exclusion are the controls that exist for that.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import math
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -31,7 +35,7 @@ from typing import Any
 
 from pyezvizapi.exceptions import EzvizAuthVerificationCode
 
-from .token import write_owner_only
+from .token import warn_if_not_owner_only, write_owner_only
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -43,6 +47,9 @@ CLOUD_KEY_ATTEMPT_INTERVAL = 24 * 3600.0
 # debugging by trying their two candidate codes in turn must not buy one cloud
 # refusal (and plausibly one email) per switch.
 _REFUSED_CODE_MEMORY = 3
+
+# The digest key's size: 32 random bytes, 256 bits of HMAC key.
+_DIGEST_KEY_BYTES = 32
 
 
 def _as_timestamp(value: Any) -> float | None:
@@ -64,14 +71,21 @@ def _serial_fingerprint(serial: str) -> str:
     return hashlib.sha256(serial.encode()).hexdigest()[:16]
 
 
-def _code_digest(code: str) -> str:
-    """A truncated digest of an elevation code, for the guard file.
+def _code_digest(code: str, key: bytes) -> str:
+    """A keyed digest of an elevation code, for the guard file.
 
     The code is a credential the same way the key is, so it is stored hashed,
     never as it was typed -- the guard only needs to recognise the SAME code
-    when it sees it again, not to know it.
+    when it sees it again, not to know it. The hash is keyed (CRYPTO-02): an
+    unsalted SHA-256 of a six-digit code is brute-forced offline in seconds by
+    anyone who reads the guard file, backups included. The key is the
+    installation's own random one, kept in a separate owner-only file that the
+    add-on's backup excludes alongside the guard, so a leaked guard file alone
+    reveals nothing about the codes. Digests an earlier version wrote unsalted
+    simply never match again -- a one-time cost of at most one re-ask per stale
+    code, bounded by the day latch the same file carries.
     """
-    return hashlib.sha256(code.encode()).hexdigest()[:16]
+    return hmac.new(key, code.encode(), hashlib.sha256).hexdigest()[:16]
 
 
 def _refused_code_key(fingerprint: str) -> str:
@@ -94,6 +108,7 @@ def _refused_codes(record: Any) -> list[str]:
 
 
 def _read_json(path: Path) -> dict[str, Any]:
+    warn_if_not_owner_only(path)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -110,7 +125,40 @@ class MediaKeyStore:
     def __init__(self, path: Path, guard_path: Path) -> None:
         self._path = path
         self._guard_path = guard_path
+        # The key the refused-code digests are keyed with, beside the guard file
+        # it protects and excluded from backups with it (CRYPTO-02).
+        self._digest_key_path = guard_path.with_name(f"{guard_path.stem}.digestkey")
+        self._digest_key: bytes | None = None
         self._lock = threading.Lock()
+
+    def _key(self) -> bytes:
+        """The installation's digest key, generated on first use and kept owner-only.
+
+        A key file that is missing or damaged is regenerated rather than fatal:
+        the digests it orphaned simply never match again, which costs at most
+        one re-ask per stale code under the day latch. A key that cannot be
+        persisted degrades the refused-code memory for this run only -- the
+        timestamp latch, keyed by serial, is unaffected -- and says so loudly.
+        """
+        if self._digest_key is not None:
+            return self._digest_key
+        try:
+            key = bytes.fromhex(self._digest_key_path.read_text(encoding="ascii").strip())
+            if len(key) != _DIGEST_KEY_BYTES:
+                raise ValueError(f"wrong length {len(key)}")
+        except (OSError, ValueError):
+            key = os.urandom(_DIGEST_KEY_BYTES)
+            try:
+                write_owner_only(self._digest_key_path, key.hex())
+            except OSError as err:
+                _LOGGER.warning(
+                    "The media-key digest key could not be stored in %s (%s): refused "
+                    "codes will not be remembered across restarts.",
+                    self._digest_key_path,
+                    err,
+                )
+        self._digest_key = key
+        return key
 
     @property
     def path(self) -> Path:
@@ -177,7 +225,7 @@ class MediaKeyStore:
 
             fingerprint = _serial_fingerprint(serial)
             refused_code_key = _refused_code_key(fingerprint)
-            code_digest = _code_digest(code) if code else None
+            code_digest = _code_digest(code, self._key()) if code else None
             attempts = _read_json(self._guard_path)
             if code is None:
                 # The guard's check belongs to the refusal that emails the owner; a

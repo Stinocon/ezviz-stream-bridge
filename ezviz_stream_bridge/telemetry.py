@@ -101,7 +101,9 @@ from .token import (
     SESSION_REJECTED_EXIT,
     read_token_file,
     session_rejected,
+    store_renewal,
     stored_feature_code,
+    warn_if_not_owner_only,
     write_owner_only,
 )
 
@@ -484,7 +486,18 @@ class Telemetry:
 
 
 class _BrokerPublish:
-    """Turns `Published` messages into paho publishes on one client."""
+    """Turns `Published` messages into paho publishes on one client.
+
+    Called from more than one thread on purpose -- the main loop's `tick`, and
+    the EZVIZ push client's network thread (`on_push` publishes an availability
+    message) -- and that is safe with this wiring: `_connect_broker` runs the
+    broker's network loop on a thread of its own (`loop_start()`), and
+    `Client.publish()` only queues the message for that loop to write, a queue
+    paho documents as safe to feed from any thread. The one publish path that
+    never goes through here is the broker's own network thread (`on_message`
+    queues a command instead), which is what keeps a slow cloud roundtrip off
+    the broker connection, not a thread-safety concern.
+    """
 
     def __init__(self, client: mqtt.Client) -> None:
         self._client = client
@@ -506,10 +519,16 @@ class _TokenSaver:
     a dead push. Identical snapshots are skipped on the way to that: the
     worker hands over a full token on every rotation, and most rotations
     change nothing the file cares about.
+
+    The write goes through token.store_renewal with the session this process
+    started from as the base: when the supervisor has moved the file on to a
+    newer session in the meantime, this process's older-chain renewal is
+    dropped rather than clobbering it (M-5).
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, base_session_id: str | None = None) -> None:
         self._path = path
+        self._base_session_id = base_session_id
         self._lock = threading.Lock()
         self._last_written: str | None = None
 
@@ -519,7 +538,13 @@ class _TokenSaver:
                 payload = json.dumps(dict(token))
                 if payload == self._last_written:
                     return
-                write_owner_only(self._path, payload)
+                if store_renewal(self._path, token, self._base_session_id):
+                    self._base_session_id = token.get("session_id")
+                    _LOGGER.info("The EZVIZ push worker renewed the session: token stored.")
+                # Either way the payload is remembered: an unchanged snapshot is
+                # not re-examined on every rotation, and a dropped one stays
+                # dropped while the file holds the newer session.
+                self._last_written = payload
             except (OSError, TypeError, ValueError) as err:
                 _LOGGER.error(
                     "Could not persist the renewed EZVIZ token to %s: %s. "
@@ -527,9 +552,6 @@ class _TokenSaver:
                     self._path,
                     err,
                 )
-                return
-            self._last_written = payload
-            _LOGGER.info("The EZVIZ push worker renewed the session: token stored.")
 
 
 def _discovery_prefix_arg(text: str) -> str:
@@ -632,6 +654,7 @@ def _read_credentials(path: Path | None) -> tuple[str, str]:
     """
     if path is None:
         return "", ""
+    warn_if_not_owner_only(path)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as err:
@@ -717,8 +740,9 @@ def main(argv: list[str] | None = None) -> int:
             feature_code=stored_feature_code(token),
             # The channel-99 worker rotates its credentials and hands every
             # renewed token to this callback; without it the worker refuses to
-            # start.
-            on_token_updated=_TokenSaver(args.token_file),
+            # start. The session this process started from is the renewal's
+            # base, so a supervisor write that moved the file on wins (M-5).
+            on_token_updated=_TokenSaver(args.token_file, token.get("session_id")),
         )
     except (EzvizAuthTokenExpired, EzvizPushFatalError, PyEzvizError) as err:
         # The construction itself validates the channel-99 identity and the

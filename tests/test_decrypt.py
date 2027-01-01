@@ -9,6 +9,8 @@ sends" is the library's own decryptor, which was measured against real streams.
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 from Crypto.Cipher import AES
 
@@ -341,6 +343,45 @@ def test_a_packet_that_never_completes_cannot_grow_the_buffer_without_bound(
     out += decryptor.flush()
 
     assert len(out) == len(unbounded_pes), "pass-through must not drop bytes"
+
+
+def test_held_nal_bytes_are_dropped_not_reordered_when_the_buffer_overflows(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Regression: the overflow path used to emit the NAL's held bytes after `out`.
+
+    Those bytes were taken from a video payload the walk had already emitted, so
+    writing them back at the cap placed them behind the packets that followed
+    them -- a reordering a demuxer can only read as corruption. They are dropped
+    now, and the drop is said once per decryptor rather than per malformed packet.
+    """
+    monkeypatch.setattr(decrypt_module, "_MAX_PENDING", 1000)
+    body_tail = b"\x41\x42\x43\x44\x45"  # a partial AES block the NAL state holds
+    nal = START + b"\x26\x01" + _encrypt_body(b"\x55" * 16) + body_tail
+    # An unterminated video PES: the walker parks inside it until the cap gives.
+    garbage = b"\x00\x00\x01\xe0\x00\x00" + b"\x80\x00\x00" + b"\x5c" * 3000
+
+    decryptor = PsVideoDecryptor(KEY)
+    out = decryptor.feed(PACK + _pes(nal))
+    with caplog.at_level(logging.WARNING, logger="ezviz_stream_bridge.decrypt"):
+        for chunk in _split(garbage, 512):
+            out += decryptor.feed(chunk)
+        out += decryptor.flush()
+
+    assert body_tail not in out, "orphaned NAL bytes must not be emitted after later data"
+    assert out.endswith(garbage[2048:]), "the walker's own pending still passes through"
+    assert len(caplog.records) == 1
+    assert "dropped 5 NAL byte(s)" in caplog.records[0].getMessage()
+
+    # A second malformed run: more orphans, but the warning is rate-limited to one.
+    out += decryptor.feed(PACK + _pes(nal))
+    with caplog.at_level(logging.WARNING, logger="ezviz_stream_bridge.decrypt"):
+        for chunk in _split(garbage, 512):
+            out += decryptor.feed(chunk)
+        out += decryptor.flush()
+
+    assert out.count(body_tail) == 0, "the second run's orphans are dropped as well"
+    assert len(caplog.records) == 1, "the drop is warned about once, not per overflow"
 
 
 def test_a_block_aligned_body_ending_in_zero_is_decrypted_to_the_end() -> None:

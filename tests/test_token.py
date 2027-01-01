@@ -8,6 +8,7 @@ read as an expired session.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import stat
 from pathlib import Path
@@ -30,8 +31,10 @@ from ezviz_stream_bridge.token import (
     TokenStore,
     UserActionRequiredError,
     _http_status,
+    interprocess_lock,
     read_token_file,
     session_rejected,
+    store_renewal,
     stored_feature_code,
     valid_mfa_code,
 )
@@ -817,3 +820,105 @@ def test_the_mfa_code_rule_is_shared_and_keeps_leading_zeros() -> None:
     for bad in ("abc123", "12 34", "１２３４５６", "12.5"):
         with pytest.raises(MfaRequiredError):
             valid_mfa_code(bad)
+
+
+# -- cross-process renewal writes (M-5) -----------------------------------------------------------
+
+
+def test_a_renewal_is_written_while_the_file_still_holds_its_base(tmp_path: Path) -> None:
+    path = tmp_path / "ezviz_token.json"
+    path.write_text(json.dumps({"session_id": "base", "rf_session_id": "rf"}))
+
+    assert store_renewal(path, {"session_id": "renewed"}, "base") is True
+    assert json.loads(path.read_text())["session_id"] == "renewed"
+
+
+def test_a_renewal_is_dropped_when_the_file_moved_on_to_another_session(
+    tmp_path: Path,
+) -> None:
+    """M-5: the supervisor and the push worker renew the same stored session
+    from different processes, and their threading locks cannot see each other.
+    The writer that lands second must not overwrite the first's newer session
+    with its own older-chain one -- a rotated refresh session makes the
+    clobbered chain useless and costs a fresh login at the next start."""
+    path = tmp_path / "ezviz_token.json"
+    path.write_text(json.dumps({"session_id": "newer", "rf_session_id": "rf2"}))
+
+    assert store_renewal(path, {"session_id": "older-chain"}, "base") is False
+    assert json.loads(path.read_text())["session_id"] == "newer"
+
+
+def test_a_renewal_already_in_the_file_is_a_no_op(tmp_path: Path) -> None:
+    path = tmp_path / "ezviz_token.json"
+    before = json.dumps({"session_id": "renewed", "rf_session_id": "rf"})
+    path.write_text(before)
+
+    assert store_renewal(path, {"session_id": "renewed"}, "base") is False
+    assert path.read_text() == before
+
+
+def test_the_interprocess_lock_file_is_owner_only_and_carries_nothing(tmp_path: Path) -> None:
+    path = tmp_path / "ezviz_token.json"
+    with interprocess_lock(path):
+        lock = tmp_path / "ezviz_token.json.lock"
+        assert stat.S_IMODE(lock.stat().st_mode) == 0o600
+        assert lock.read_text() == ""
+
+
+# -- read-side permission warning (TOK-02) ---------------------------------------------------------
+
+
+def test_a_credential_file_readable_by_others_warns_once_per_path(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """TOK-02: every credential is written owner-only, so a file that reads
+    back with group/other bits set was loosened by hand, by a restore or by a
+    copy. The read side is where every door passes; it warns rather than
+    refuses, because the read itself is not the leak."""
+    caplog.set_level(logging.WARNING)
+    path = tmp_path / "ezviz_token.json"
+    path.write_text(json.dumps({"session_id": "one"}))
+    path.chmod(0o644)
+
+    read_token_file(path)
+    read_token_file(path)
+    warnings = [r for r in caplog.records if "owner-only" in r.getMessage()]
+    assert len(warnings) == 1, "one warning per path, not one per read"
+
+    # A path that reads back owner-only again is forgotten, so a later
+    # regression warns anew rather than never.
+    path.chmod(0o600)
+    read_token_file(path)
+    path.chmod(0o644)
+    read_token_file(path)
+    warnings = [r for r in caplog.records if "owner-only" in r.getMessage()]
+    assert len(warnings) == 2
+
+
+def test_an_owner_only_credential_file_warns_about_nothing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING)
+    path = tmp_path / "ezviz_token.json"
+    path.write_text(json.dumps({"session_id": "one"}))
+    path.chmod(0o600)
+
+    read_token_file(path)
+
+    assert [r for r in caplog.records if "owner-only" in r.getMessage()] == []
+
+
+# -- login failure wording (TOK-04) ----------------------------------------------------------------
+
+
+def test_the_actionable_login_failure_names_the_reason_not_the_display_sentence() -> None:
+    """TOK-04: the library's display sentence can change between releases and
+    can echo account data into the log; the stable reason is what travels."""
+    err = EzvizLoginError(
+        "Login refused for account someone@example.com.", reason="terminal_limit"
+    )
+    action = token_module._login_action_required(err)  # noqa: SLF001 - the translation is the test
+    assert action is not None
+    message = str(action)
+    assert "terminal_limit" in message
+    assert "someone@example.com" not in message

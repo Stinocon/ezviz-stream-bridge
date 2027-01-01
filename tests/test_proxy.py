@@ -265,6 +265,116 @@ def test_no_video_arms_the_cooldown_like_a_camera_timeout() -> None:
     server.server_close()
 
 
+def test_a_stream_request_during_the_wake_cooldown_is_refused_with_retry_after() -> None:
+    """HTTP-04: the 200 used to go out before the subscribe that waits out the
+    cooldown, so a consumer could hold a successful response with not one byte
+    of body for the whole cooldown. The refusal names when to come back, and
+    the status probe -- which is not a stream request -- keeps answering."""
+    server, _clock = _cooldown_server(30.0)
+    server.start_cooldown()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/BB1234567.ts")
+        response = conn.getresponse()
+        assert response.status == 503
+        assert response.getheader("Retry-After") == "30"
+        response.read()
+        conn.close()
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/status")
+        assert conn.getresponse().status == 200
+        conn.close()
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+def test_a_connection_that_never_completes_its_request_head_is_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-2: the per-read timeout bounds every recv but not the connection, so a
+    peer dripping bytes just inside it would park a handler thread forever.
+    The watchdog shuts the socket at the absolute deadline whatever the drip
+    rate -- here the head simply never completes."""
+    monkeypatch.setattr(proxy_module, "REQUEST_HEAD_DEADLINE", 0.3)
+    server = ProxyServer(
+        ("127.0.0.1", 0),
+        client=object(),
+        serial="BB1234567",
+        path="/BB1234567.ts",
+        ffmpeg_path="ffmpeg",
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=5) as conn:
+            # A request line and one header, but no terminating blank line.
+            conn.sendall(b"GET /BB1234567.ts HTTP/1.1\r\nHost: test\r\n")
+            conn.settimeout(5)
+            # The watchdog's shutdown ends the blocked read as an EOF, not a
+            # timeout: the connection is gone well inside the read timeout.
+            assert conn.recv(1024) == b""
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+def test_connections_over_the_cap_are_closed_at_accept(server: ProxyServer) -> None:
+    """M-2: over the cap the socket is closed in the accept loop, before a
+    handler thread exists for it -- the flood spends a syscall per connection
+    instead of a thread and a socket each."""
+    for _ in range(proxy_module.MAX_CONNECTIONS):
+        assert server._connection_slots.acquire(blocking=False)  # noqa: SLF001 - the cap is the test
+    refused = socket.socket()
+    try:
+        server.process_request(refused, ("127.0.0.1", 12345))
+        assert refused.fileno() == -1, "the refused socket must be closed"
+    finally:
+        refused.close()
+        for _ in range(proxy_module.MAX_CONNECTIONS):
+            server._connection_slots.release()
+
+
+def test_connection_slots_are_all_returned_after_a_request_completes() -> None:
+    """M-2 accounting: every slot taken at accept is released when the
+    connection closes -- a leak here would turn the cap into a slow self-DoS."""
+    server = ProxyServer(
+        ("127.0.0.1", 0),
+        client=object(),
+        serial="BB1234567",
+        path="/BB1234567.ts",
+        ffmpeg_path="ffmpeg",
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.request("GET", "/status")
+        conn.getresponse().read()
+        conn.close()
+
+        acquired = 0
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and acquired < proxy_module.MAX_CONNECTIONS:
+            if server._connection_slots.acquire(blocking=False):  # noqa: SLF001 - the cap is the test
+                acquired += 1
+            else:
+                time.sleep(0.05)
+        for _ in range(acquired):
+            server._connection_slots.release()
+        assert acquired == proxy_module.MAX_CONNECTIONS, "a connection slot leaked"
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
 def test_no_parameter_sets_arms_the_cooldown_like_a_camera_timeout() -> None:
     """A stream that cannot be opened holds the next wake-up back instead of looping.
 

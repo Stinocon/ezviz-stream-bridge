@@ -257,17 +257,29 @@ class LanSession:
         Follows the cloud session once the fallback has taken over, because from
         that moment the cloud session is the one whose ending the log describes.
         """
-        if self._delegated:
-            return self._cloud.abort_reason
         with self._lock:
-            return self._abort_reason
+            # The flag is written by run() on its own thread and read here from
+            # any thread; the lock gives the read the same happens-before the
+            # write does. The cloud session is asked OUTSIDE the lock: nesting
+            # this lock with the cloud session's own would order them, and the
+            # abort path takes this one first -- the reverse order elsewhere
+            # would deadlock.
+            delegated = self._delegated
+            reason = self._abort_reason
+        if delegated:
+            return self._cloud.abort_reason
+        return reason
 
     @property
     def metrics(self) -> SessionMetrics:
         """The timings and counts of whichever session actually served."""
-        if self._delegated:
+        with self._lock:
+            delegated = self._delegated
+            own = self._own_metrics
+        if delegated:
+            # Outside the lock, same rule as abort_reason above.
             return self._cloud.metrics
-        return self._own_metrics
+        return own
 
     def abort(self, reason: str) -> None:
         """End the session: close the LAN stream, and say why in the close line."""
@@ -280,7 +292,15 @@ class LanSession:
         self._cloud.abort(reason)
 
     def run(self, output: BinaryIO) -> None:
-        """Serve the camera's own stream until it ends or `abort` is called."""
+        """Serve the camera's own stream until it ends or `abort` is called.
+
+        Read/close contract: the LAN stream's socket is this object's alone. It
+        is closed by `abort` (from any thread) or by the pump/copy when the
+        stream ends -- never by the consumer, and never left to the process's
+        exit. After the close, the pump's next read returns an empty chunk: a
+        clean end reported as the session finishing, not an error, and one that
+        already served is never replaced by the cloud fallback.
+        """
         if self.abort_reason is not None:
             return
         try:
@@ -292,8 +312,14 @@ class LanSession:
                 self._connection_id,
                 unavailable,
             )
-            self._delegated = True
-            self._own_metrics = SessionMetrics()
+            # Under the lock: abort_reason/metrics read this flag from other
+            # threads, and the delegation is one decision -- a reader that
+            # saw the not-yet-delegated flag together with the reset
+            # accounting would report a session that is no longer the one
+            # serving.
+            with self._lock:
+                self._delegated = True
+                self._own_metrics = SessionMetrics()
             self._cloud.run(output)
         finally:
             self._refresh_packet_count()

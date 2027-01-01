@@ -9,10 +9,13 @@ those false sets were cached and served to every join, where FFmpeg refused them
 keyframe at a time -- the H.264 twin of the issue #2 `hevc.py` documents. The checks
 here are the fields a decoder refuses a parameter set over, and nothing more: the
 bits the standard fixes, the ids and their ranges, the picture size, and the fields
-each flag owns. A VUI is where they stop: real cameras carry one
+each flag owns. An SPS stops at its VUI gate -- real cameras carry one
 (`vui_parameters_present_flag` set), and reading past the gate would refuse the very
-streams this bridge exists to serve -- the optional tail is accepted, not read, the
-same way `hevc.read_sps` stops after the picture size.
+streams this bridge exists to serve -- while a PPS is read in full, extension block
+and stop bit included, because it carries no such optional tail. The one input a
+PPS borrows from its SPS, chroma_format_idc, is tried as each candidate value. The
+level_idc byte is read but not checked: decoders ignore it and real encoders emit
+values Annex A never assigned.
 """
 
 # Protocol field values below stay next to the bit reads that give them meaning.
@@ -35,11 +38,6 @@ _H264_PROFILES = frozenset(
 _NAL_HEADER_BYTES = 1
 _SPS_TYPE = 7
 _PPS_TYPE = 8
-# Every level_idc Annex A has assigned, spelled as the SPS spells it: 10 * level, with
-# 1b the odd 9. Level 4.1 is 41; a reader that forgot it would refuse half the cameras.
-_LEVELS = frozenset(
-    (9, 10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51, 52, 60, 61, 62)
-)
 # The profiles that spell out chroma_format_idc and the bit depths, where the rest imply
 # 4:2:0 8-bit: the branch of the syntax only a high profile enters.
 _CHROMA_PROFILES = frozenset((44, 83, 86, 100, 110, 118, 122, 128, 134, 135, 138, 139, 244))
@@ -90,13 +88,20 @@ def _skip_scaling_list(bits: _Bits, size: int) -> None:
 
     The deltas decide whether the entries after them exist at all (`nextScale`), so
     the arithmetic runs even though the list itself is thrown away -- a reader that
-    only counted entries would lose its place in the bits.
+    only counted entries would lose its place in the bits. Once `nextScale` reaches
+    zero no further bits are read (FFmpeg's decoder breaks out the same way), and a
+    delta outside [-128, 127] is refused, the range the semantics allow.
     """
     last_scale = 8
     next_scale = 8
     for _ in range(size):
         if next_scale != 0:
-            next_scale = (last_scale + _se(bits) + 256) % 256
+            delta = _se(bits)
+            if not -128 <= delta <= 127:
+                raise UnreadableParameterSetError(
+                    "scaling list delta is outside the range the semantics allow"
+                )
+            next_scale = (last_scale + delta + 256) % 256
         if next_scale:
             last_scale = next_scale
 
@@ -112,6 +117,24 @@ def _skip_scaling_lists(bits: _Bits, chroma_format_idc: int) -> None:
     for index in range(12 if chroma_format_idc == 3 else 8):
         if bits.u(1):  # seq_scaling_list_present_flag[i]
             _skip_scaling_list(bits, 16 if index < 6 else 64)
+
+
+def _more_rbsp_data(data: bytes, position: int) -> bool:
+    """The specification's more_rbsp_data() gate, decided on whole bytes.
+
+    The rbsp stop bit is the last 1 bit a parameter set carries: after it come only
+    zeros up to the byte boundary and optional cabac_zero_word padding bytes, so the
+    last non-zero byte holds the stop bit in its least significant set bit. Extension
+    data exists exactly when that bit sits past the fields read so far. The scan runs
+    from the end of the buffer rather than bit by bit from the middle, so a relay
+    that appends megabytes of padding costs one rstrip instead of a read per bit.
+    """
+    end = len(data.rstrip(b"\x00"))
+    if end == 0:
+        return False  # no stop bit anywhere; the stop-bit read refuses the unit
+    lowest_set_bit = data[end - 1] & -data[end - 1]
+    stop_bit = (end - 1) * 8 + (7 - (lowest_set_bit.bit_length() - 1))
+    return stop_bit > position
 
 
 def _check_header(unit: bytes, what: str, nal_type: int) -> None:
@@ -164,9 +187,13 @@ def _read_sps(unit: bytes) -> None:  # noqa: PLR0912, PLR0915 - the SPS is one b
         )
     if bits.u(8) & 0x03:
         raise UnreadableParameterSetError("SPS constraint reserved bits are not zero")
-    level_idc = bits.u(8)
-    if level_idc not in _LEVELS:
-        raise UnreadableParameterSetError(f"SPS level {level_idc} does not exist")
+    # level_idc is read and then deliberately not checked: Annex A assigns the values
+    # a conformant encoder may spell, but decoders ignore the byte (FFmpeg stores it
+    # and moves on), and real encoders -- hardware SDKs above all -- emit levels the
+    # annex never assigned. Refusing one escalates into "your key is wrong" downstream
+    # for a stream that would have decoded, which is the failure this module exists
+    # to avoid; the profile byte above and the structural fields below carry the gate.
+    bits.skip(8)  # level_idc
     sps_id = bits.ue()
     if sps_id > _MAX_SPS_ID:
         raise UnreadableParameterSetError(f"SPS id {sps_id} is out of range")
@@ -242,21 +269,49 @@ def _read_sps(unit: bytes) -> None:  # noqa: PLR0912, PLR0915 - the SPS is one b
     _ends_on_stop_bit(bits, "SPS")
 
 
-def _read_pps(unit: bytes) -> None:
-    """The PPS fields whose order is not in doubt, each with its spec bound.
+def _read_pps_tail(bits: _Bits, data: bytes, chroma_format_idc: int) -> None:
+    """The PPS extension block and trailing bits, for one chroma_format_idc candidate.
 
-    Scope is deliberate. An earlier version read the whole PPS including the
-    se(v) tail and the conditional deblocking block, and falsely refused real
-    libx264 high-profile sets (verified against fresh ffmpeg encodes): a
-    validator that refuses a legal camera set is worse than one that filters
-    less, because the refusal escalates into "your key is wrong" downstream.
-    The fields read here -- ids, entropy mode, picture-order present, slice
-    groups, default ref indices, weighted prediction -- are plain u/ue reads at
-    the front of the unit whose decoded values match encoder defaults, and
-    together with the SPS gate and the {SPS, PPS} completeness rule they close
-    the ciphertext false-pass hole the header-only check left open.
+    Rec. ITU-T H.264 7.3.2.2 as FFmpeg's decoder reads it: six 4x4 scaling lists,
+    then the 8x8 pair `transform_8x8_mode_flag` unlocks, then the four 4:4:4 chroma
+    twins at chroma_format_idc 3. An earlier guess at that count desynchronized
+    every field behind the lists and falsely refused real custom-quant-matrix sets.
     """
-    bits = _Bits(_rbsp(unit), "PPS")
+    if _more_rbsp_data(data, bits.position):
+        transform_8x8_mode = bits.u(1)
+        if bits.u(1):  # pic_scaling_matrix_present_flag
+            for _ in range(6):
+                if bits.u(1):
+                    _skip_scaling_list(bits, 16)
+            if transform_8x8_mode:
+                for _ in range(2 + (4 if chroma_format_idc == 3 else 0)):
+                    if bits.u(1):
+                        _skip_scaling_list(bits, 64)
+        if not -12 <= _se(bits) <= 12:  # second_chroma_qp_index_offset
+            raise UnreadableParameterSetError(
+                "PPS second_chroma_qp_index_offset is out of range"
+            )
+    _ends_on_stop_bit(bits, "PPS")
+
+
+def _read_pps(unit: bytes) -> None:
+    """Every field of the PPS, each with the bound its semantics give it.
+
+    The tail past weighted_bipred_idc was once left unread: an attempt to read it
+    falsely refused real libx264 sets because the extension block's layout was
+    guessed rather than taken from the specification. Read the way Rec. ITU-T H.264
+    7.3.2.2 spells it, the whole unit parses cleanly on every real set tried
+    (35 ffmpeg/x264 encodes, including high10, 4:4:4 and custom-quant-matrix
+    streams), and the false-pass rate on scrambled bodies drops from ~33% to well
+    under 1%.
+
+    One input the PPS itself does not carry is chroma_format_idc, which owns how
+    many scaling lists the extension block holds; it lives in the referenced SPS,
+    which a lone PPS unit cannot see. Each candidate value is tried and the unit is
+    accepted when one parses cleanly to its stop bit.
+    """
+    data = _rbsp(unit)
+    bits = _Bits(data, "PPS")
     pps_id = bits.ue()
     if pps_id > _MAX_PPS_ID:
         raise UnreadableParameterSetError(f"PPS id {pps_id} is out of range")
@@ -273,6 +328,28 @@ def _read_pps(unit: bytes) -> None:
     bits.skip(1)  # weighted_pred_flag
     if bits.u(2) == 3:  # weighted_bipred_idc
         raise UnreadableParameterSetError("PPS weighted_bipred_idc is the reserved value 3")
+    if not -26 <= _se(bits) <= 25:  # pic_init_qp_minus26
+        raise UnreadableParameterSetError("PPS pic_init_qp_minus26 is out of range")
+    if not -26 <= _se(bits) <= 25:  # pic_init_qs_minus26
+        raise UnreadableParameterSetError("PPS pic_init_qs_minus26 is out of range")
+    if not -12 <= _se(bits) <= 12:  # chroma_qp_index_offset
+        raise UnreadableParameterSetError("PPS chroma_qp_index_offset is out of range")
+    bits.skip(3)  # deblocking_filter_control_present, constrained_intra_pred,
+    # redundant_pic_cnt_present -- flags a decoder stores, none it refuses over
+    position = bits.position
+    problems = []
+    for chroma_format_idc in (0, 1, 2, 3):
+        attempt = _Bits(data, "PPS")
+        attempt.skip(position)
+        try:
+            _read_pps_tail(attempt, data, chroma_format_idc)
+        except UnreadableParameterSetError as err:
+            problems.append(str(err))
+        else:
+            return
+    raise UnreadableParameterSetError(
+        "PPS tail reads as no chroma format: " + "; ".join(sorted(set(problems)))
+    )
 
 
 def sps_problem(unit: bytes) -> str | None:

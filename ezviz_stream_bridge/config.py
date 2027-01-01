@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
@@ -149,6 +150,37 @@ class CameraConfig:
         return f"/{self.serial}.ts"
 
 
+def checked_region(options: Mapping[str, Any]) -> str:
+    """The region out of the options, behind the custom-region gate (CFG-03).
+
+    Shared by the add-on configuration and the camera-listing hint, so the two
+    doors cannot disagree about what a region is. A host outside EZVIZ's own
+    domain fails later as a login error that reads exactly like wrong
+    credentials, which sends the user chasing the password instead of the
+    region -- so a custom host is now an explicit opt-in (allow_custom_region)
+    rather than a warning nobody may have read. The suffix check itself stays
+    a heuristic: EZVIZ's regions are per-account, and a hard list would refuse
+    a real one.
+    """
+    region = str(options.get("region") or "").strip() or DEFAULT_REGION
+    if region.endswith(".ezvizlife.com"):
+        return region
+    if options.get("allow_custom_region"):
+        _LOGGER.warning(
+            "region %r is a custom host, accepted because allow_custom_region is "
+            "set: a login against it may fail for a reason that reads as wrong "
+            "credentials.",
+            region,
+        )
+        return region
+    raise ConfigError(
+        f"region {region!r} is not an EZVIZ API host (expected something like "
+        "apiieu.ezvizlife.com, apius.ezvizlife.com, apiisgp.ezvizlife.com): a typo "
+        "here fails later as a login error that reads like wrong credentials. If you "
+        "really run against a custom host, set the allow_custom_region option."
+    )
+
+
 @dataclass(frozen=True)
 class BridgeConfig:
     """Everything the supervisor needs for a run."""
@@ -234,17 +266,7 @@ class BridgeConfig:
                 "out the stream tokens, so the bridge cannot start without an account."
             )
 
-        region = str(options.get("region") or "").strip() or DEFAULT_REGION
-        if not region.endswith(".ezvizlife.com"):
-            # A typo here fails later as a login error nobody can place, which is
-            # exactly how a wrong password reads. Not fatal: a custom region that
-            # really exists is nobody's business to forbid.
-            _LOGGER.warning(
-                "region %r does not look like an EZVIZ API host (expected something "
-                "like apiieu.ezvizlife.com, apius, apiisgp): a login against it may "
-                "fail for a reason that reads as wrong credentials.",
-                region,
-            )
+        region = checked_region(options)
 
         raw_cameras = options.get("cameras")
         if not isinstance(raw_cameras, list) or not raw_cameras:

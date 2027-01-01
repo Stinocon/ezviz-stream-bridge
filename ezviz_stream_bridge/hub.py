@@ -167,7 +167,9 @@ class StreamHub:
                 session = self._make_session(connection_id)
                 self._session = session
                 self._replay.clear()
-                self._on_track(session)
+                # The thread is created (and so made visible to later joins)
+                # before it is started: a consumer arriving in the window below
+                # finds a producer to join instead of starting a second session.
                 self._producer = threading.Thread(
                     target=self._run,
                     args=(connection_id, session),
@@ -176,24 +178,46 @@ class StreamHub:
                 )
                 subscription = Subscription(session)
                 self._subscribers.add(subscription)
-                try:
-                    self._producer.start()
-                except RuntimeError:
-                    self._subscribers.discard(subscription)
-                    self._session = None
-                    self._producer = None
-                    self._on_untrack(session)
-                    session.abort("error")
-                    self._condition.notify_all()
-                    raise
+            else:
+                session = self._session
+                if session is None:
+                    raise RuntimeError("stream hub producer has no session")
+                subscription = Subscription(session, bytes(self._replay))
+                self._subscribers.add(subscription)
                 return subscription
 
-            session = self._session
-            if session is None:
-                raise RuntimeError("stream hub producer has no session")
-            subscription = Subscription(session, bytes(self._replay))
-            self._subscribers.add(subscription)
-            return subscription
+        # The lifecycle callbacks run outside the condition: they take the proxy's
+        # active-session lock, and holding this condition across another lock's body
+        # orders the two locks -- an ordering some future path through that lock back
+        # into the hub would deadlock on. The window this opens is benign: a second
+        # consumer can join between the release and the producer's start, but the
+        # replay buffer was cleared a moment ago so its tail is empty, and its read()
+        # blocks until the producer publishes -- exactly the wait the consumer that
+        # paid for the session performs. The one hazard the window adds is a start
+        # failure with a joiner already parked on the never-started producer; the
+        # rollback below finishes every subscription still on this session so no
+        # consumer waits on a stream that will never publish.
+        self._on_track(session)
+        try:
+            self._producer.start()
+        except RuntimeError:
+            with self._condition:
+                self._subscribers.discard(subscription)
+                # Everything still subscribed joined during the window above (the
+                # not-None producer kept any other session from being created), so
+                # finishing the set finishes exactly this session's consumers.
+                for joined in tuple(self._subscribers):
+                    joined._finish("error")
+                self._subscribers.clear()
+                self._session = None
+                self._producer = None
+                self._condition.notify_all()
+            # Outside the condition, same rule as _on_track above; the producer
+            # thread never existed, so this is the session's only untrack.
+            self._on_untrack(session)
+            session.abort("error")
+            raise
+        return subscription
 
     def unsubscribe(self, subscription: Subscription) -> None:
         """Remove one consumer and abort the upstream only after the last one leaves."""

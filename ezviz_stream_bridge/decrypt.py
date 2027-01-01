@@ -5,7 +5,9 @@ RTP headers) and the codec NAL headers stay in the clear, and only the leading
 `_NAL_ENCRYPTED_PREFIX` bytes of each NAL body are encrypted -- AES-128-ECB, with the
 camera's media key zero-padded or truncated to 16 bytes. The key is the cloud's
 `encryptkey` for the camera (see `media_key.py`), which is derived from the verification
-code printed on the device.
+code printed on the device. ECB with a code-derived key is the camera protocol's own
+choice, not this bridge's (CRYPTO-01): the bridge decrypts what the camera encrypts and
+has no say in how.
 
 Two decryptors live here, one per transport:
 
@@ -35,9 +37,13 @@ trailing block untouched for the same reason.
 
 from __future__ import annotations
 
+import logging
+
 from Crypto.Cipher import AES
 
 from .mpeg_ps import _next_system_start, _pes_payload_bounds
+
+_LOGGER = logging.getLogger(__name__)
 
 # The leading bytes of each NAL body that the camera encrypts. Measured on the family's
 # streams: keyframes are the NALs that matter, and only their head is protected.
@@ -328,6 +334,9 @@ class PsVideoDecryptor:
         # coordinates of the bytes that feed call returned -- valid for the one-shot
         # `decrypt_ps`, which is the only user.
         self._last_video_pes: tuple[int, int] | None = None
+        # Set once the overflow path has dropped a NAL's orphaned bytes, so a stream that
+        # is nothing but malformed packets cannot say so on every one of them.
+        self._warned_orphans = False
 
     def feed(self, data: bytes) -> bytes:
         """Decrypt video PES payloads in `data`, returning a well-formed program stream."""
@@ -342,13 +351,23 @@ class PsVideoDecryptor:
             # that carries no length -- so what it still holds is passed through as it
             # arrived, undecrypted like the rest of that packet, and the buffer stays
             # bounded. Whatever the stream sends next is scanned for start codes afresh.
-            # The NAL's held bytes are orphans by design: they are emitted here, after
-            # the packets the walk already emitted into `out`, which places them later
-            # than their stream position. The stream was already malformed enough to
-            # park the walker for 2 MiB; a demuxer scanning for the next start code
-            # skips the stray tail, and the walk realigns at the next packet.
-            out += self._nal.flush() + bytes(self._pending)
+            # The NAL's held bytes are orphans: they were taken from a video payload the
+            # walk already emitted into `out`, and emitting them here would place them
+            # after the packets that followed them -- a reordering a demuxer can only
+            # read as corruption. They are dropped instead, with the warning below
+            # saying so once: the stream was already malformed enough to park the walker
+            # for 2 MiB, and the walk realigns at the next packet either way.
+            orphans = self._nal.flush()  # state reset either way: the walk starts over
+            out += bytes(self._pending)
             self._pending.clear()
+            if orphans and not self._warned_orphans:
+                self._warned_orphans = True
+                _LOGGER.warning(
+                    "dropped %d NAL byte(s) still held when a malformed program stream "
+                    "overflowed the decryptor's bound: they belonged before packets "
+                    "already emitted, and re-emitting them would reorder the stream",
+                    len(orphans),
+                )
         return out
 
     def flush_pending(self) -> bytes:

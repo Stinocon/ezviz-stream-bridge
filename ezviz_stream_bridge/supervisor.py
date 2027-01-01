@@ -234,6 +234,16 @@ class Supervisor:
         supervised = [*self._proxies]
         if self._telemetry is not None:
             supervised.append(self._telemetry)
+        # The pass is two phases: first account for what the pass found (a
+        # health check, an exit, a wait), collecting the processes this pass
+        # will start; then one shared token check for all of them, then the
+        # starts. One pass can start several cameras at once -- a boot, or a
+        # cloud outage that took them all down -- and checking the token per
+        # start spent one identical cloud call per camera (SUP-03). The token
+        # store's trust window dedupes the plain checks, but a proxy that just
+        # reported the session rejected forces its check past that window, and
+        # several such proxies in one pass stacked one forced check each.
+        to_start: list[_Proxy] = []
         for proxy in supervised:
             if self._stopping:
                 # A fatal failure stops the add-on mid-pass; the cameras still
@@ -259,7 +269,61 @@ class Supervisor:
                     proxy.logged_wait = True
                 continue
 
-            self._start(proxy)
+            to_start.append(proxy)
+
+        # A signal may have landed mid-loop; the pass stops spending like the
+        # loop above already does.
+        if self._stopping:
+            return
+        if to_start and not self._ensure_for_pass(to_start):
+            return
+        for proxy in to_start:
+            # Same check the collection loop makes per iteration: a signal that
+            # landed during the shared check must not start the rest of the pass.
+            if self._stopping:
+                return
+            self._start(proxy, ensured=True)
+
+    def _ensure_for_pass(self, starting: list[_Proxy]) -> bool:
+        """One token check shared by every process this pass starts.
+
+        Forced when any of them just reported the session rejected -- the very
+        case where trusting a recent check is wrong -- so the one check covers
+        the strongest demand any start in the pass makes. False when nothing
+        should start this pass: a login only the user can fix has stopped the
+        add-on, or every start has been rescheduled onto its own backoff.
+        """
+        try:
+            self._tokens.ensure(force=any(proxy.needs_login for proxy in starting))
+        except UserActionRequiredError as err:
+            # Retrying cannot help: a missing verification code, a refused
+            # credential or a locked account are all the user's to fix, and
+            # the shared check means this is said once for the whole pass, not
+            # once per camera. Stopping makes the add-on show as failed, which
+            # is the honest state and the only one that gets the user to read
+            # the log.
+            _LOGGER.error("%s", err)
+            self._fatal = True
+            self._stopping = True
+            return False
+        except Exception as err:  # noqa: BLE001 - the reason is logged and retried
+            # The same accounting each start used to apply to itself, paid by
+            # every process this pass would have started: they all missed the
+            # same session, and they all come back through their own backoff.
+            for proxy in starting:
+                proxy.failures += 1
+                proxy.logged_wait = False
+                proxy.next_attempt_at = self._clock() + proxy.backoff
+            _LOGGER.error(
+                "Cannot get a working EZVIZ session (%s); the %d process(es) due "
+                "this pass retry in their own backoff.",
+                err,
+                len(starting),
+            )
+            return False
+        for proxy in starting:
+            proxy.needs_login = False
+        return True
 
     def _health_check(self, proxy: _Proxy) -> None:
         """Probe a running camera proxy's /status; terminate it after repeated failures.
@@ -378,31 +442,37 @@ class Supervisor:
         finally:
             client.close_session()
 
-    def _start(self, proxy: _Proxy) -> None:
-        """Refresh the token if needed, then start this process."""
-        try:
-            self._tokens.ensure(force=proxy.needs_login)
-            proxy.needs_login = False
-        except UserActionRequiredError as err:
-            # Retrying cannot help: a missing verification code, a refused
-            # credential or a locked account are all the user's to fix. Stopping
-            # makes the add-on show as failed, which is the honest state and the
-            # only one that gets the user to read the log.
-            _LOGGER.error("%s", err)
-            self._fatal = True
-            self._stopping = True
-            return
-        except Exception as err:  # noqa: BLE001 - the reason is logged and retried
-            proxy.failures += 1
-            proxy.logged_wait = False
-            proxy.next_attempt_at = self._clock() + proxy.backoff
-            _LOGGER.error(
-                "%s: cannot get a working EZVIZ session (%s). Retrying in %.0fs.",
-                proxy.label,
-                err,
-                proxy.backoff,
-            )
-            return
+    def _start(self, proxy: _Proxy, *, ensured: bool = False) -> None:
+        """Refresh the token if needed, then start this process.
+
+        `ensured` is how `_reconcile` shares one token check across the whole
+        pass; a direct call (and every test that drives one start on its own)
+        still does its own check.
+        """
+        if not ensured:
+            try:
+                self._tokens.ensure(force=proxy.needs_login)
+                proxy.needs_login = False
+            except UserActionRequiredError as err:
+                # Retrying cannot help: a missing verification code, a refused
+                # credential or a locked account are all the user's to fix. Stopping
+                # makes the add-on show as failed, which is the honest state and the
+                # only one that gets the user to read the log.
+                _LOGGER.error("%s", err)
+                self._fatal = True
+                self._stopping = True
+                return
+            except Exception as err:  # noqa: BLE001 - the reason is logged and retried
+                proxy.failures += 1
+                proxy.logged_wait = False
+                proxy.next_attempt_at = self._clock() + proxy.backoff
+                _LOGGER.error(
+                    "%s: cannot get a working EZVIZ session (%s). Retrying in %.0fs.",
+                    proxy.label,
+                    err,
+                    proxy.backoff,
+                )
+                return
 
         command = self._command_for(proxy)
 

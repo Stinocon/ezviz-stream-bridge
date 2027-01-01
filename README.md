@@ -363,7 +363,11 @@ documented in the add-on README's telemetry section, which is where the feature 
 them is `mqtt_tls` (boolean, default `false`): it wraps the connection to the broker in TLS
 with the system's certificate authorities. Recommended for any broker that is not on the same
 host — the config warns when a non-loopback `mqtt_host` is combined with credentials and no
-TLS, because that sends the broker login and every camera state in cleartext.
+TLS, because that sends the broker login and every camera state in cleartext. The command
+topics (`ezviz/<serial>/<entity>/set`) carry no authentication of their own — the broker's ACLs
+are the only thing between the LAN and the cameras, so give the broker credentials and an ACL
+that separates the bridge's login from Home Assistant's (the add-on README's telemetry section
+has a concrete Mosquitto example).
 
 Three more are optional because their defaults live in the proxy: `first_video_timeout`
 (seconds a session waits for the camera's first video packet, 25 by default, `0` waits
@@ -377,8 +381,10 @@ the lifetime of a shared upstream and closes all its HTTP consumers at once; it 
 The easiest way to find it is to fill in the credentials, leave `serial` empty and start once:
 the run fails, and the log then lists every camera on the account with its serial. It is also in
 the EZVIZ app under *Settings → Device Information*, and on the device label near the QR code.
-`region` is `apiieu` for Europe, `apius` for the Americas, `apiisgp` for Singapore; the wrong
-one looks exactly like a wrong password.
+`region` is the full API host: `apiieu.ezvizlife.com` for Europe, `apius.ezvizlife.com` for the
+Americas, `apiisgp.ezvizlife.com` for Singapore; the wrong one looks exactly like a wrong
+password. A host outside `*.ezvizlife.com` is refused at configuration time unless the
+`allow_custom_region` option is set — a typo'd region must not send you chasing the password.
 
 A single camera's proxy can also be run on its own, which is the quickest way to watch one
 connection's lifecycle: `python -m ezviz_stream_bridge.proxy --help`. `--first-video-timeout`

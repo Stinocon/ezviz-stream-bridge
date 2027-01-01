@@ -25,6 +25,8 @@ from pyezvizapi.exceptions import (
 )
 
 import ezviz_stream_bridge.telemetry as telemetry_module
+from ezviz_stream_bridge import device_adapter
+from ezviz_stream_bridge.device_adapter import CloudCameras
 from ezviz_stream_bridge.telemetry import (
     PUSH_DOWN_EXIT_AFTER,
     Telemetry,
@@ -1037,6 +1039,25 @@ def test_the_token_saver_never_raises_to_the_worker(tmp_path) -> None:
     saver({"session_id": "one"})  # must not raise
 
 
+def test_the_token_saver_drops_a_renewal_the_file_moved_past(tmp_path) -> None:
+    """M-5: the saver writes only while the file still holds the session its
+    renewal descends from. Once the supervisor has stored a newer session, the
+    worker's older-chain renewal is dropped rather than clobbering it -- and
+    the saver keeps dropping while the file holds that newer session."""
+    path: Path = tmp_path / "token.json"
+    path.write_text(json.dumps({"session_id": "base", "rf_session_id": "rf"}))
+    saver = _TokenSaver(path, "base")
+
+    saver({"session_id": "worker-renewal", "rf_session_id": "rf"})
+    assert json.loads(path.read_text())["session_id"] == "worker-renewal"
+
+    # The supervisor logs in fresh in the meantime: the file moves on.
+    path.write_text(json.dumps({"session_id": "supervisor-new", "rf_session_id": "rf2"}))
+    saver({"session_id": "worker-later", "rf_session_id": "rf"})
+
+    assert json.loads(path.read_text())["session_id"] == "supervisor-new"
+
+
 def test_the_push_discovery_rides_every_poll_and_converges() -> None:
     """The sensor's discovery is a fixed retained payload republished on every
     poll, like the cameras' own: a broker restart, a wiped retained tree or a
@@ -1481,3 +1502,38 @@ def test_a_push_and_an_expiry_pass_concurrent_do_not_raise() -> None:
         thread.join(timeout=10)
 
     assert not errors
+
+
+def test_a_status_answer_that_is_not_a_mapping_is_treated_as_unreadable(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The cloud's status answer is untrusted input like any other: a truncated
+    or hostile payload shaped like a list or a string would crash the telemetry
+    model's .get() calls downstream. The adapter warns and reports the camera
+    unreadable for the pass -- the same verdict as a failed read, not a failed
+    pass -- while a mapping (and a None) still pass through untouched."""
+
+    class Client:
+        @staticmethod
+        def get_device_infos(_serial: str) -> object:
+            return {"BB1234567": {"deviceInfos": {"name": "Front door"}}}
+
+    adapter = CloudCameras(Client())  # type: ignore[arg-type]
+    for garbage in (["not", "a", "mapping"], "a hostile string"):
+        monkeypatch.setattr(device_adapter, "camera_status", lambda *_a, _g=garbage, **_k: _g)
+        with caplog.at_level(logging.WARNING):
+            assert adapter.status("BB1234567") is None
+        assert any(
+            "was not a mapping" in record.getMessage() for record in caplog.records
+        ), garbage
+        caplog.clear()
+
+    monkeypatch.setattr(device_adapter, "camera_status", lambda *_a, **_k: None)
+    with caplog.at_level(logging.WARNING):
+        assert adapter.status("BB1234567") is None
+    assert not caplog.records, "a None answer is the camera's own verdict, not damage"
+
+    monkeypatch.setattr(
+        device_adapter, "camera_status", lambda *_a, **_k: {"Motion_Trigger": False}
+    )
+    assert adapter.status("BB1234567") == {"Motion_Trigger": False}

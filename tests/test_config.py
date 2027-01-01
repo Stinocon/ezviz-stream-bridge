@@ -551,3 +551,27 @@ def test_a_remote_broker_with_tls_stays_quiet(caplog: pytest.LogCaptureFixture) 
         )
     )
     assert not any("cleartext" in record.getMessage() for record in caplog.records)
+
+
+def test_a_custom_region_is_refused_without_the_opt_in() -> None:
+    """CFG-03: a host outside EZVIZ's domain used to draw a warning and then
+    fail at login as if the password were wrong. It is now an explicit opt-in,
+    and the refusal names the option that grants it."""
+    with pytest.raises(ConfigError, match="allow_custom_region"):
+        BridgeConfig.from_options(_options(region="api.example.com"))
+
+
+def test_a_custom_region_is_accepted_with_the_opt_in(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING)
+    config = BridgeConfig.from_options(
+        _options(region="api.example.com", allow_custom_region=True)
+    )
+    assert config.region == "api.example.com"
+    assert any("allow_custom_region" in r.getMessage() for r in caplog.records)
+
+
+def test_an_ezviz_region_needs_no_opt_in() -> None:
+    config = BridgeConfig.from_options(_options(region="apius.ezvizlife.com"))
+    assert config.region == "apius.ezvizlife.com"

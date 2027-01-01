@@ -215,6 +215,57 @@ def test_abort_reason_and_metrics_follow_the_cloud_fallback() -> None:
     assert session.metrics.video_packets == 42
 
 
+class _StallingCloud:
+    """A fallback session whose abort_reason blocks until the test allows it."""
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    @property
+    def abort_reason(self) -> str | None:
+        self.entered.set()
+        self.release.wait(2)
+        return "no video"
+
+    def abort(self, _reason: str) -> None:
+        return
+
+    def run(self, _output: object) -> None:
+        return
+
+
+def test_the_cloud_fallback_is_asked_outside_the_lan_lock() -> None:
+    """`abort_reason` reads the delegation flag under the LAN lock but asks the
+    cloud session outside it. The abort path takes the LAN lock first, so a read
+    that nested the cloud call inside the LAN lock would order the two locks the
+    other way round -- the classic deadlock. A reader parked inside the cloud
+    session's answer must leave the LAN lock free for anyone else."""
+    cloud = _StallingCloud()
+    session = LanSession(client=object(), serial="BB1234567", cloud=cloud)  # type: ignore[arg-type]
+    session._delegated = True  # noqa: SLF001 - the state the reader must consult
+
+    results: list[str | None] = []
+    reader = threading.Thread(target=lambda: results.append(session.abort_reason), daemon=True)
+    reader.start()
+    assert cloud.entered.wait(2), "abort_reason never reached the cloud session"
+
+    lan_lock_taken: list[bool] = []
+
+    def take_the_lan_lock() -> None:
+        with session._lock:  # noqa: SLF001 - pinning the lock order is the point
+            lan_lock_taken.append(True)
+
+    taker = threading.Thread(target=take_the_lan_lock, daemon=True)
+    taker.start()
+    taker.join(2)
+    assert lan_lock_taken == [True], "the LAN lock was held across the cloud session's answer"
+
+    cloud.release.set()
+    reader.join(2)
+    assert results == ["no video"]
+
+
 def test_a_close_failure_after_serving_is_logged_not_fatal(caplog) -> None:
     class _UnclosableStream(_FakeLiveStream):
         def close(self) -> None:

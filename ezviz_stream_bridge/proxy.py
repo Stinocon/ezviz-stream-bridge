@@ -62,6 +62,7 @@ from .token import (
     read_token_file,
     session_rejected,
     stored_feature_code,
+    warn_if_not_owner_only,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -74,6 +75,22 @@ PEER_POLL_INTERVAL = 0.5
 # itself: once the stream is under way the handler writes, and a slow consumer is the
 # subscriber buffer's business, not this one.
 REQUEST_READ_TIMEOUT = 30.0
+
+# The absolute deadline for a connection's whole request head, on top of the per-read
+# timeout above (M-2). The per-read timeout bounds every single recv, so a slowloris
+# that drips one byte just inside it keeps a handler thread parked forever -- and
+# ThreadingHTTPServer spawns those threads unbounded, one per connection. The watchdog
+# arms at accept and shuts the socket down at the deadline unless the request head
+# completed, which ends the blocked read whatever the drip rate. A real consumer --
+# go2rtc, the status probe -- sends its head in milliseconds.
+REQUEST_HEAD_DEADLINE = 30.0
+
+# The most connections the server holds at once (M-2). Each one parks a handler
+# thread for the life of its stream, and the threads are otherwise unbounded; a
+# handful of stream consumers is the normal shape here, so the cap sits far above
+# it and far below what a flood could spend. A connection over the cap is closed
+# at accept, before a handler thread exists for it.
+MAX_CONNECTIONS = 64
 
 # The largest request body do_POST will read and discard. A reboot request carries no
 # body at all; the bound exists so a client announcing a huge Content-Length is not
@@ -176,6 +193,9 @@ class ProxyServer(ThreadingHTTPServer):
         self._sessions: set[CloudSession | LanSession] = set()
         self._restart_requested = False
         self._draining = False
+        # The connection cap's slots (M-2): acquired in process_request before a
+        # handler thread exists, released when that thread's connection closes.
+        self._connection_slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         super().__init__(address, _ProxyHandler)
         self.hub = StreamHub(
             make_session=self._make_session,
@@ -188,6 +208,38 @@ class ProxyServer(ThreadingHTTPServer):
             on_no_video=lambda conn_id: _on_no_video(self, conn_id),
             max_duration=max_stream_duration,
         )
+
+    def process_request(self, request: socket.socket, client_address: tuple[str, int]) -> None:
+        """Take a connection slot before the handler thread exists (M-2).
+
+        Over the cap the socket is closed here, in the accept loop, rather than
+        spawning a thread that would park on a read: the flood spends a syscall
+        per connection instead of a thread and a socket each. The slot is
+        released in process_request_thread when the connection closes, and here
+        again if spawning the thread itself fails.
+        """
+        if not self._connection_slots.acquire(blocking=False):
+            _LOGGER.warning(
+                "[HTTP] connection from=%s refused: %d connections already open",
+                client_address[0],
+                MAX_CONNECTIONS,
+            )
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connection_slots.release()
+            raise
+
+    def process_request_thread(
+        self, request: socket.socket, client_address: tuple[str, int]
+    ) -> None:
+        """Release the connection slot when the handler thread's work is done."""
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_slots.release()
 
     def _make_session(self, conn_id: int) -> CloudSession | LanSession:
         with self._active_lock:
@@ -599,7 +651,44 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     # half-open connection to one timeout's worth of thread.
     timeout = REQUEST_READ_TIMEOUT
 
+    def setup(self) -> None:
+        """Arm the request-head watchdog (M-2) once the socket exists.
+
+        The per-read timeout above bounds every recv but not the connection: a
+        peer that drips one byte per timeout keeps its handler thread forever.
+        The watchdog fires once, at the absolute deadline, and shuts the socket
+        down unless the request head completed by then -- a shutdown ends a
+        blocked readline whatever the drip rate, and the handler thread exits
+        through the stdlib's own error path.
+        """
+        super().setup()
+        self._request_dispatched = threading.Event()
+        self._head_watchdog = threading.Timer(REQUEST_HEAD_DEADLINE, self._kill_slow_connection)
+        self._head_watchdog.daemon = True
+        self._head_watchdog.start()
+
+    def _kill_slow_connection(self) -> None:
+        if self._request_dispatched.is_set():
+            return
+        _LOGGER.warning(
+            "[HTTP] connection from=%s gave no complete request within %.0fs: closing it",
+            self.client_address[0],
+            REQUEST_HEAD_DEADLINE,
+        )
+        with contextlib.suppress(OSError):
+            self.connection.shutdown(socket.SHUT_RDWR)
+
+    def _mark_dispatched(self) -> None:
+        """The request head completed: disarm the watchdog for this connection."""
+        self._request_dispatched.set()
+        self._head_watchdog.cancel()
+
+    def finish(self) -> None:
+        self._head_watchdog.cancel()
+        super().finish()
+
     def do_GET(self) -> None:  # noqa: N802, PLR0912, PLR0915 - one complete HTTP lifecycle
+        self._mark_dispatched()
         server = cast(ProxyServer, self.server)
         # One answer per connection, always: the response carries no Content-Length
         # and no chunked encoding, so the body is EOF-delimited and the socket must
@@ -629,6 +718,27 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         if server.draining:
             self.send_error(503, "Shutting down")
+            return
+        # HTTP-04: with no session running, the subscribe below is what waits out
+        # the wake cooldown -- and the 200 used to go out before it, so a consumer
+        # could hold a successful response with not one byte of body for the whole
+        # cooldown (up to MAX_WAKE_COOLDOWN). Refuse up front instead, with
+        # Retry-After telling the consumer when to come back; a consumer that is
+        # already attached to a running session is never refused here.
+        cooldown_left = server.cooldown_remaining
+        if server.session_count == 0 and cooldown_left > 0:
+            retry_after = max(1, math.ceil(cooldown_left))
+            _LOGGER.info(
+                "[HTTP] stream request from=%s refused during the wake cooldown: "
+                "%.0fs left, Retry-After %d",
+                self.client_address[0],
+                cooldown_left,
+                retry_after,
+            )
+            self.send_response(503)
+            self.send_header("Retry-After", str(retry_after))
+            self.send_header("Connection", "close")
+            self.end_headers()
             return
         conn_id = server.next_id()
         peer = f"{self.client_address[0]}:{self.client_address[1]}"
@@ -736,6 +846,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             )
 
     def do_POST(self) -> None:  # noqa: N802
+        self._mark_dispatched()
         server = cast(ProxyServer, self.server)
         self.close_connection = True
         self._drain_request_body()
@@ -1014,6 +1125,7 @@ def _load_media_key(path: Path, serial: str) -> str | None:
     and handing it to the decryptor would surface as an unrelated failure inside
     the session instead of a diagnosis at start-up.
     """
+    warn_if_not_owner_only(path)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1042,6 +1154,7 @@ def _load_reboot_token(path: Path | None) -> str | None:
     """
     if path is None:
         return None
+    warn_if_not_owner_only(path)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):

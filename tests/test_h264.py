@@ -20,6 +20,10 @@ PPS_HIGH = bytes.fromhex("68ebe3cb22c0")
 # The CPD5 doorphone's own head set, as the streamhead tests carry it.
 SPS_CPD5 = b"\x67\x42\x00\x1e\x95\xa8\xc0\x4b\x20"
 PPS_CPD5 = b"\x68\xee\x31\x12"
+# An x264 --cqm jvt encode: the PPS extension block carries
+# pic_scaling_matrix_present_flag with its scaling-list flags, the layout an
+# earlier full-parse attempt guessed wrong and falsely refused.
+PPS_CQM = bytes.fromhex("68ebe3cb3002c0")
 
 
 def _pack(*fields: str) -> bytes:
@@ -63,10 +67,43 @@ def _sps_bits(
 SPS_NO_VUI = _sps_bits()
 
 
+def _pps_bits(
+    *,
+    init_qp: str = "00111",
+    chroma_qp: str = "00101",
+    extension: str = "10001011",
+) -> bytes:
+    """The high-profile PPS of PPS_HIGH spelled by hand, one field at a time.
+
+    The default spells reproduce PPS_HIGH byte for byte; only the field under
+    test varies, so a refusal is the varied field's and nothing else's. The
+    extension default is transform_8x8_mode_flag 1, pic_scaling_matrix_present
+    0, second_chroma_qp_index_offset -2 ('00101'), then the stop bit.
+    """
+    return b"\x68" + _pack(
+        "1",  # pic_parameter_set_id 0
+        "1",  # seq_parameter_set_id 0
+        "1",  # entropy_coding_mode_flag (cabac)
+        "0",  # bottom_field_pic_order_in_frame_present_flag
+        "1",  # num_slice_groups_minus1 0
+        "011",  # num_ref_idx_l0_default_active_minus1 2
+        "1",  # num_ref_idx_l1_default_active_minus1 0
+        "1",  # weighted_pred_flag
+        "10",  # weighted_bipred_idc 2
+        init_qp,  # pic_init_qp_minus26, default se(-3)
+        "1",  # pic_init_qs_minus26 se(0)
+        chroma_qp,  # chroma_qp_index_offset, default se(-2)
+        "1",  # deblocking_filter_control_present_flag
+        "0",  # constrained_intra_pred_flag
+        "0",  # redundant_pic_cnt_present_flag
+        extension,  # the extension block and rbsp stop bit, or just the stop bit
+    )
+
+
 def test_real_parameter_sets_read() -> None:
     for unit in (SPS, SPS_HIGH, SPS_CPD5, SPS_NO_VUI):
         assert sps_problem(unit) is None
-    for unit in (PPS, PPS_HIGH, PPS_CPD5):
+    for unit in (PPS, PPS_HIGH, PPS_CPD5, PPS_CQM, _pps_bits()):
         assert pps_problem(unit) is None
 
 
@@ -85,9 +122,13 @@ def test_a_profile_the_specification_never_assigned_is_refused() -> None:
     assert problem is not None and "profile" in problem
 
 
-def test_a_level_that_does_not_exist_is_refused() -> None:
-    problem = sps_problem(SPS[:3] + b"\x7f" + SPS[4:])
-    assert problem is not None and "level" in problem
+def test_a_level_the_annex_never_assigned_is_accepted() -> None:
+    """F9: level_idc is read but not checked. Annex A assigns the values a
+    conformant encoder may spell, but decoders ignore the byte and real encoders
+    -- hardware SDKs above all -- emit levels the annex never assigned; refusing
+    one escalates into 'your key is wrong' for a stream that would have decoded."""
+    assert sps_problem(SPS[:3] + b"\x7f" + SPS[4:]) is None
+    assert sps_problem(SPS[:3] + b"\x00" + SPS[4:]) is None
 
 
 def test_the_constraint_reserved_bits_are_checked() -> None:
@@ -177,16 +218,58 @@ def test_a_pps_naming_an_sps_that_is_out_of_range_is_refused() -> None:
     assert problem is not None and "SPS 32" in problem
 
 
+def test_a_pps_tail_field_out_of_range_is_refused() -> None:
+    """The se(v) fields the prefix-only gate never read, each past its bound."""
+    # pic_init_qp_minus26 se(26): ue(51) -- five zeros, a one, then 110100.
+    problem = pps_problem(_pps_bits(init_qp="00000110100"))
+    assert problem is not None and "pic_init_qp_minus26" in problem
+    # chroma_qp_index_offset se(13): ue(26) -- four zeros, a one, then 11011.
+    problem = pps_problem(_pps_bits(chroma_qp="000011011"))
+    assert problem is not None and "chroma_qp_index_offset" in problem
+    # second_chroma_qp_index_offset se(13), inside the extension block.
+    problem = pps_problem(_pps_bits(extension="10" + "000011011" + "1"))
+    assert problem is not None and "second_chroma_qp_index_offset" in problem
+
+
+def test_a_pps_scaling_list_delta_out_of_range_is_refused() -> None:
+    """pic_scaling_matrix_present with a list whose first delta is se(-129),
+    one past the [-128, 127] the semantics allow: ue(257) -- eight zeros, a
+    one, then 100000010."""
+    extension = "0" + "1" + "1" + "00000000100000010" + "1" + "1"
+    problem = pps_problem(_pps_bits(extension=extension))
+    assert problem is not None and "scaling list delta" in problem
+
+
+def test_a_pps_scaling_list_with_flat_deltas_reads() -> None:
+    """The same extension with a present 4x4 list of sixteen zero deltas
+    (nextScale never leaves 8), the body no real sample in the corpus carries."""
+    extension = "0" + "1" + "1" + "1" * 16 + "0" * 5 + "1" + "1"
+    assert pps_problem(_pps_bits(extension=extension)) is None
+
+
+def test_a_pps_carrying_data_past_its_stop_bit_is_refused() -> None:
+    """The appended byte moves the last 1 bit past the real stop bit, so the
+    gate reads an extension block out of the garbage and no chroma format
+    parses it cleanly -- refused either way, with the tail's failure named."""
+    problem = pps_problem(PPS + b"\xff")
+    assert problem is not None and "no chroma format" in problem
+    # Whole zero bytes of padding after the stop bit stay tolerated (F10).
+    assert pps_problem(PPS + b"\x00") is None
+
+
 def test_scrambled_bodies_never_pass_as_an_sps() -> None:
     """Encrypted bodies behind real headers, twenty thousand times over each: the profile
     byte cleared the old bar one time in sixteen, and the fields behind it are what
     the cache actually needed to read.
 
-    The assertion is a bound, not zero (F6): the measured false-pass rate is about
-    one draw in six thousand, so a fixed-seed 'passes == 0' pins one PRNG sequence
-    and fails on most other seeds -- it would be 'fixed' by re-rolling the seed
-    rather than by tightening the code. 60k draws at 1/6000 expects ~10 passes;
-    the bound sits far above that and far below the old bar's ~3750.
+    The assertion is a bound, not zero (F6): a fixed-seed 'passes == 0' pins one
+    PRNG sequence and fails on most other seeds -- it would be 'fixed' by
+    re-rolling the seed rather than by tightening the code. Measured over these
+    60k draws the gate passes ~0.19% (one in ~530), the rate after F9 stopped
+    checking level_idc -- decoders ignore the byte and real encoders emit levels
+    Annex A never assigned, so the check cost real streams more than it bought
+    here. The bound sits far above the measured rate and far below the old
+    bar's ~3750.
     """
     passes = 0
     draws = 0
@@ -200,17 +283,18 @@ def test_scrambled_bodies_never_pass_as_an_sps() -> None:
             draws += 1
             if sps_problem(unit[:1] + bytes(body)) is None:
                 passes += 1
-    assert passes <= draws // 1000
+    assert passes <= draws // 200
 
 
 def test_scrambled_bodies_rarely_pass_as_a_pps() -> None:
-    """The PPS twin of the SPS scramble test (F3/F6). Measured over these 60k draws
-    the prefix fields pass ~33% of random bodies -- down from the ~96% the id-only
-    check passed, but far from the SPS gate's ~0.02%. The PPS gate is deliberately
-    prefix-only (the se(v) tail's field order false-rejected real libx264 sets when
-    read in full), so the bound pins the measured rate with room for seed noise and
-    catches a regression back to the old bar; the joint poisoning risk is SPS-gate
-    times PPS-gate and is documented in the module docstring."""
+    """The PPS twin of the SPS scramble test (F3/F6). The gate now reads the
+    whole unit -- se(v) tail, extension block, stop bit -- the way Rec. ITU-T
+    H.264 7.3.2.2 spells it, after the prefix-only version measured ~33% on
+    these draws. Measured now: ~1.6% on these short bodies (longer bodies pass
+    far less often, ~0.7% over 1-8 bytes). The bound pins the measured rate
+    with room for seed noise and catches a regression back towards the old
+    bar; the joint poisoning risk is SPS-gate times PPS-gate, ~3e-5 per pair
+    on these measurements, and is documented in the module docstring."""
     passes = 0
     draws = 0
     for unit in (PPS, PPS_HIGH, PPS_CPD5):
@@ -223,4 +307,4 @@ def test_scrambled_bodies_rarely_pass_as_a_pps() -> None:
             draws += 1
             if pps_problem(unit[:1] + bytes(body)) is None:
                 passes += 1
-    assert passes <= draws * 0.45
+    assert passes <= draws // 20

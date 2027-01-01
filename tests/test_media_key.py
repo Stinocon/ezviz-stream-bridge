@@ -8,6 +8,7 @@ it. Neither the keys nor the code are ever logged.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import stat
@@ -301,3 +302,31 @@ def test_alternating_two_wrong_codes_does_not_re_ask_the_cloud(tmp_path: Path) -
         assert store.ensure(refused, SERIAL, code=code, now=lambda: 1_000_000.0) is None
 
     assert len(refused.calls) == 2, "the second round of each code must not re-ask"
+
+
+def test_refused_code_digests_are_keyed_and_the_key_file_is_separate(tmp_path: Path) -> None:
+    """CRYPTO-02: an unsalted hash of a six-digit code is brute-forced offline
+    in seconds by anyone who reads the guard file -- backups included. The
+    digest is keyed with the installation's own random key, kept in a separate
+    owner-only file beside the guard, so a leaked guard file alone reveals
+    nothing about the codes."""
+    store = _store(tmp_path)
+    refused = FakeClient(fail_with=EzvizAuthVerificationCode("MFA code required"))
+
+    assert store.ensure(refused, SERIAL, code="654321", now=lambda: 1_000_000.0) is None
+
+    guard = (tmp_path / "attempts.json").read_text()
+    assert hashlib.sha256(b"654321").hexdigest()[:16] not in guard, "unsalted digest"
+    assert "654321" not in guard
+
+    key_file = tmp_path / "attempts.digestkey"
+    assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+    assert len(bytes.fromhex(key_file.read_text().strip())) == 32
+
+    # A new store instance -- the next process or restart -- still recognises
+    # the refused code, because the key persisted: the repeated code must not
+    # reach the cloud again.
+    again = _store(tmp_path)
+    later = FakeClient(fail_with=EzvizAuthVerificationCode("MFA code required"))
+    assert again.ensure(later, SERIAL, code="654321", now=lambda: 1_000_000.0 + 3600) is None
+    assert later.calls == []

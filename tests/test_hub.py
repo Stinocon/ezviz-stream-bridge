@@ -301,3 +301,75 @@ def test_a_camera_side_ending_is_a_camera_timeout_whatever_the_wire_looked_like(
 
         assert reason == "camera timeout", ending
         assert routes == ["camera timeout"], ending
+
+
+def test_the_track_callback_runs_outside_the_hub_condition() -> None:
+    """The lifecycle callbacks take the proxy's active-session lock, so invoking
+    them under the hub condition ordered the two locks -- and the first path
+    through the proxy lock back into the hub would deadlock. A callback that
+    re-enters the hub pins the order: publish() takes the condition, which is
+    not reentrant, so a callback run under it would hang. The guarded thread
+    turns that hang into a failure instead of a wedged test."""
+    hub, _sessions = _hub()
+    hub._on_track = lambda _session: hub.publish(b"tracked")  # noqa: SLF001 - the ordering pin
+
+    subscribed: list[Subscription] = []
+
+    def subscribe() -> None:
+        subscribed.append(hub.subscribe(1))
+
+    subscriber = threading.Thread(target=subscribe, daemon=True)
+    subscriber.start()
+    subscriber.join(2)
+    assert not subscriber.is_alive(), "subscribe() deadlocked inside a lifecycle callback"
+    assert subscribed, "subscribe() never returned"
+    subscription = subscribed[0]
+    try:
+        # The callback's publish completed before the producer even started, so
+        # it is the subscription's very first chunk.
+        assert _wait_for_data(subscription) == b"tracked"
+    finally:
+        hub.unsubscribe(subscription)
+
+
+def test_a_producer_that_cannot_start_rolls_back_and_untracks_outside_the_condition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The failed-start path rolls the hub's state back under the condition and
+    calls the untrack callback outside it, the same lock order the track
+    callback lives by -- or a callback that re-enters the hub there would hang
+    the subscribing thread with the condition held."""
+    calls: list[str] = []
+    hub, sessions = _hub()
+    hub._on_track = lambda _session: calls.append("track")  # noqa: SLF001 - the ordering pin
+    hub._on_untrack = lambda _session: (  # noqa: SLF001 - the ordering pin
+        calls.append("untrack"),
+        hub.publish(b"untracked"),
+    )
+
+    class _UnstartableThread(threading.Thread):
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+    raised: list[RuntimeError] = []
+
+    def subscribe() -> None:
+        try:
+            hub.subscribe(1)
+        except RuntimeError as err:
+            raised.append(err)
+
+    # Built before the patch: the guard thread itself has to start normally.
+    subscriber = threading.Thread(target=subscribe, daemon=True)
+    monkeypatch.setattr(hub_module.threading, "Thread", _UnstartableThread)
+    subscriber.start()
+    subscriber.join(2)
+    assert not subscriber.is_alive(), "subscribe() deadlocked inside a lifecycle callback"
+    assert len(raised) == 1
+    assert calls == ["track", "untrack"], "the session was not tracked and untracked once each"
+    # The state was rolled back: the next consumer can start a fresh session.
+    with hub._condition:  # noqa: SLF001 - reading the state the rollback reset
+        assert hub._producer is None
+        assert hub._session is None
+        assert not hub._subscribers
+    assert sessions[0].abort_reason == "error"

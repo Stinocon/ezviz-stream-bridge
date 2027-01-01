@@ -244,6 +244,70 @@ def test_the_restart_after_an_expired_session_goes_through_the_token_check(
     assert proxy.running
 
 
+def _two_camera_options() -> dict[str, object]:
+    return {
+        "username": "user@example.com",
+        "password": "secret",
+        "region": "apiieu.ezvizlife.com",
+        "cameras": [
+            {"serial": "BB1234567", "port": 8558},
+            {"serial": "CC7654321", "port": 8559},
+        ],
+    }
+
+
+def test_one_pass_spends_one_forced_check_for_every_proxy_that_needs_a_login(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Several proxies that all reported the session rejected can come due in
+    the same pass -- the outage that killed one killed the other a heartbeat
+    later. A forced check each spent one cloud call per camera, past the trust
+    window that dedupes the plain ones; the pass hoists ONE shared check,
+    forced when any start in it needs a login."""
+    ensures: list[bool] = []
+
+    class RecordingTokens(_FakeTokens):
+        def ensure(self, *, force: bool = False) -> None:
+            ensures.append(force)
+
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", lambda command: _FakeProcess())
+    supervisor = Supervisor(  # type: ignore[arg-type]
+        BridgeConfig.from_options(_two_camera_options()), RecordingTokens()
+    )
+    for proxy in supervisor._proxies:
+        supervisor._note_exit(proxy, _ExitedProcess(SESSION_REJECTED_EXIT))  # type: ignore[arg-type]
+        proxy.next_attempt_at = 0.0
+
+    supervisor._reconcile()
+
+    assert ensures == [True]
+    assert all(proxy.running for proxy in supervisor._proxies)
+    # A start that was covered by the pass's check does not need its own.
+    assert all(proxy.needs_login is False for proxy in supervisor._proxies)
+
+
+def test_one_plain_check_covers_a_pass_that_starts_several_proxies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A boot starts every camera at once; the pass shares its one (unforced)
+    token check across all of them instead of making each start its own."""
+    ensures: list[bool] = []
+
+    class RecordingTokens(_FakeTokens):
+        def ensure(self, *, force: bool = False) -> None:
+            ensures.append(force)
+
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", lambda command: _FakeProcess())
+    supervisor = Supervisor(  # type: ignore[arg-type]
+        BridgeConfig.from_options(_two_camera_options()), RecordingTokens()
+    )
+
+    supervisor._reconcile()
+
+    assert ensures == [False]
+    assert all(proxy.running for proxy in supervisor._proxies)
+
+
 @pytest.mark.parametrize(
     ("option", "flag"),
     [

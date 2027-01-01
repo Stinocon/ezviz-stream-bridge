@@ -2017,6 +2017,11 @@ class CloudSession:
             # read. FFmpeg gets its EOF here rather than a few lines below, which is where it was
             # always going to come from anyway.
             self._close_audio()
+            # Frames the depacketizer produced while the watchdog was giving the audio
+            # up never reached the pipe at all, so the pipe's own count cannot see them:
+            # folded in here, they surface in the same close-path report, or the loss
+            # would be undercounted by exactly the packets in flight at the give-up.
+            self._audio_lost += sinks.dropped_audio_bytes
             self._finish_video_pipe(video_pipe)
             if depacketizer is not None:
                 self._finish_depacketizer(depacketizer)

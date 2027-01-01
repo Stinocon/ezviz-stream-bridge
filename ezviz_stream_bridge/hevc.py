@@ -79,6 +79,11 @@ class _Bits:
         self._position = 0
         self._what = what
 
+    @property
+    def position(self) -> int:
+        """Bits consumed so far, for gates that compare against the RBSP's tail."""
+        return self._position
+
     def u(self, count: int) -> int:
         if self._position + count > len(self._data) * 8:
             raise UnreadableParameterSetError(f"{self._what} ends before its fields do")

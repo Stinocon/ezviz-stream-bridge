@@ -2193,6 +2193,9 @@ def test_giving_the_audio_up_mid_packet_loses_frames_not_the_session(monkeypatch
 
     assert sinks.audio is None
     assert audio.closed
+    assert sinks.dropped_audio_bytes == len(adts_frame(bytes(8))), (
+        "the frames the give-up orphaned are counted, not vanished"
+    )
 
 
 def cpe_packet(size: int = 32) -> bytes:
