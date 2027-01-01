@@ -57,17 +57,23 @@ _VIDEO_MAX = 0xEF
 _PES_PACKET_LENGTH_MAX = 0xFFFF
 _MAX_PENDING = 2 * 1024 * 1024
 
+# How far into a payload the leading zeros of a start code may run before the scan
+# gives up (DECRYPT-02): Annex-B allows a delimiter as many zeros as it likes, and the
+# old sixteen-byte window let a legal twenty-zero run skip decryption entirely. The
+# window is still bounded -- a payload of nothing but zeros decides nothing, and the
+# caller re-asks with whatever the next feed brings.
+_START_CODE_WINDOW = 64
+
 
 def _opens_with_start_code(payload: bytes) -> bool:
     """Whether `payload` begins with an Annex-B start code: two or more zeros then 1.
 
     The number of leading zeros is the delimiter's own business -- Annex-B allows any
-    -- so the scan counts them rather than matching a fixed prefix. The window is
-    bounded because the payload is: a payload of nothing but zeros decides nothing,
-    and the caller re-asks with whatever the next feed brings.
+    -- so the scan counts them rather than matching a fixed prefix, over the whole
+    bounded window rather than a shorter one.
     """
     zeros = 0
-    for byte in payload[:16]:
+    for byte in payload[:_START_CODE_WINDOW]:
         if byte == 0:
             zeros += 1
         else:

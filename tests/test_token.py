@@ -33,6 +33,7 @@ from ezviz_stream_bridge.token import (
     read_token_file,
     session_rejected,
     stored_feature_code,
+    valid_mfa_code,
 )
 
 
@@ -807,3 +808,12 @@ def test_a_token_file_that_is_not_utf8_is_ignored(tmp_path: Path) -> None:
 
     store = _mfa_store(path)
     assert store._load() is None  # noqa: SLF001 - the recovery path is the test
+
+
+def test_the_mfa_code_rule_is_shared_and_keeps_leading_zeros() -> None:
+    """One rule for both login doors; the code travels as the string it is."""
+    assert valid_mfa_code("  012345  ") == "012345"
+    assert valid_mfa_code("") == ""
+    for bad in ("abc123", "12 34", "１２３４５６", "12.5"):
+        with pytest.raises(MfaRequiredError):
+            valid_mfa_code(bad)

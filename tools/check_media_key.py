@@ -57,8 +57,14 @@ def _ts_payloads(data: bytes) -> bytes:
             return data
         pid = ((data[offset + 1] & 0x1F) << 8) | data[offset + 2]
         counts[pid] = counts.get(pid, 0) + 1
-    # PAT (0) and SDT (0x11) carry tables, never the video.
-    video_pid = max((pid for pid in counts if pid not in (0, 0x11)), key=lambda p: counts[p])
+    # PAT (0) and SDT (0x11) carry tables, never the video. A capture with only
+    # those (a truncated probe, say) has no video PID to measure, and max() over
+    # an empty generator would traceback instead of failing cleanly.
+    candidates = [pid for pid in counts if pid not in (0, 0x11)]
+    if not candidates:
+        print("no video PID in this capture (only PAT/SDT tables).", file=sys.stderr)
+        raise SystemExit(2)
+    video_pid = max(candidates, key=lambda p: counts[p])
 
     out = bytearray()
     for offset in range(0, len(data) - _TS_PACKET + 1, _TS_PACKET):

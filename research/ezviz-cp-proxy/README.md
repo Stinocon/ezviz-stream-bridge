@@ -58,14 +58,16 @@ Roll back with `/ip firewall nat remove [find comment="ezviz-cp-proxy"]`.
 | `upstream_host` | real EZVIZ control host (default `litedev.eu.ezvizlife.com`) |
 | `upstream_port` | its port (default `8666`) |
 | `log_payload` | also write raw per-direction payload dumps — **may contain device secrets**; off by default |
-| `pcap` | also write a Wireshark-openable transcript pcap (on by default) |
+| `pcap` | also write a Wireshark-openable transcript pcap — full plaintext, **may contain device secrets**; off by default |
 
 ## Output (`/share/ezviz-cp-proxy/`)
 
-- `connections.jsonl` — one line per event: open, first-bytes (hex), close with
-  byte/segment counts and duration. Always written, no payload.
+- `connections.jsonl` — one line per event: open, first-bytes (hex preview of
+  the first 8 bytes; 32 when `log_payload` is on, which is secret-bearing),
+  close with byte/segment counts and duration. Always written.
 - `cNNNN_*.bin` — raw per-direction payloads, only when `log_payload` is on.
-- `transcript_*.pcap` — Wireshark-readable transcript, only when `pcap` is on.
+- `transcript_*.pcap` — Wireshark-readable transcript, only when `pcap` is on
+  (full plaintext, including the device token).
 
 ## Safety and reversibility
 

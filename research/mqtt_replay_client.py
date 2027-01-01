@@ -44,6 +44,9 @@ def main() -> int:
 
     with Path(args.connect_hex_file).open() as handle:
         payload = bytes.fromhex(handle.read().strip())
+    if not payload:
+        print("empty hex input: the file holds no CONNECT packet", file=sys.stderr)
+        return 2
     if payload[0] != 0x10:
         print("not an MQTT CONNECT (first byte != 0x10)", file=sys.stderr)
         return 2

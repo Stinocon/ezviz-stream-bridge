@@ -5,6 +5,7 @@ import subprocess
 
 import pytest
 
+from ezviz_stream_bridge import mpeg_ps
 from ezviz_stream_bridge.mpeg_ps import (
     DEFAULT_PACK_HEADER,
     ParameterSets,
@@ -472,3 +473,101 @@ def test_ffmpeg_decodes_a_real_h264_program_stream_after_prelude_injection() -> 
     assert decoded.returncode == 0, decoded.stderr.decode(errors="replace")
     assert probed.returncode == 0, probed.stderr.decode(errors="replace")
     assert b"codec_name=h264" in probed.stdout
+
+
+# -- H.264: the sets have to read, and the bytes have to be the wire's --------------------------
+#
+# The H.264 findings: PS-01 (units behind four-byte delimiters carried the next
+# delimiter's leading zero), PS-02 (an SPS was accepted on its header byte and the
+# profile byte behind it, which one encrypted body in sixteen still clears) and PS-03
+# (the pending PPS list sat outside the cache's byte accounting).
+
+# The CPD5 doorphone's own head set, as the streamhead tests carry it: bytes a real
+# camera sent, which is what the validator has to keep accepting.
+H264_SPS = b"\x67\x42\x00\x1e\x95\xa8\xc0\x4b\x20"
+H264_PPS = b"\x68\xee\x31\x12"
+
+
+def test_units_behind_four_byte_start_codes_arrive_as_the_wire_sent_them() -> None:
+    """PS-01: a four-byte delimiter is the three-byte one with a zero in front, so the
+    three-byte scan found each unit's end inside the next delimiter, and every unit
+    carried the next one's leading zero as its own last byte."""
+    elementary = b"".join(b"\x00\x00\x00\x01" + unit for unit in (VPS, SPS, PPS))
+    inspector = ProgramStreamInspector()
+    sets = inspector.feed(PACK + _pes(elementary)) or inspector.flush()
+    assert sets is not None and sets.complete
+    assert (sets.vps, sets.sps, sets.pps) == ((VPS,), (SPS,), (PPS,))
+
+    h264 = b"".join(b"\x00\x00\x00\x01" + unit for unit in (H264_SPS, H264_PPS))
+    inspector = ProgramStreamInspector()
+    sets = inspector.feed(PACK + _pes(h264)) or inspector.flush()
+    assert sets is not None and sets.complete
+    assert sets.codec == "h264"
+    assert (sets.vps, sets.sps, sets.pps) == ((), (H264_SPS,), (H264_PPS,))
+
+
+def test_h264_sets_are_read_in_band_with_the_pps_before_the_sps() -> None:
+    """The PPS arrives first and waits -- 0x48 is also an HEVC filler-data unit, and
+    before the codec is named a lone PPS cannot be told from one -- then moves into
+    the sets when the SPS that reads arrives."""
+    inspector = ProgramStreamInspector()
+
+    inspector.feed(PACK + _pes(START + H264_PPS + START + H264_SPS + START + b"\x41\x9a\x22"))
+
+    sets = inspector.snapshot()
+    assert sets is not None and sets.complete
+    assert sets.codec == "h264"
+    assert (sets.sps, sets.pps) == ((H264_SPS,), (H264_PPS,))
+    assert (inspector.rejected, inspector.rejection) == (0, None)
+
+
+def test_an_h264_sps_that_does_not_read_is_refused_and_counted() -> None:
+    """PS-02: the header byte and the profile byte behind it were the whole bar, and
+    one encrypted body in sixteen still clears it. The fields behind the profile byte
+    are what decide, and the refusal is counted like the HEVC ones: a stream whose
+    sets are all unreadable is a camera with Video Encryption on."""
+    scrambled = H264_SPS[:2] + bytes((i * 151 + 89) & 0xFF for i in range(len(H264_SPS) - 2))
+    inspector = ProgramStreamInspector()
+
+    inspector.feed(PACK + _pes(START + scrambled + START + H264_PPS))
+
+    assert inspector.snapshot() is None and inspector.flush() is None
+    assert inspector.rejected >= 1
+    assert inspector.rejection is not None and "SPS" in inspector.rejection
+
+
+def test_an_h264_pps_that_does_not_read_never_enters_the_pending_list() -> None:
+    """The pending list is the one place a type-8 unit is held before the codec is
+    known; a body that does not read is not a parameter set, so it does not wait there
+    -- and before the codec is named it is not counted either, because 0x48 is also an
+    HEVC filler-data unit that owes no field to this reading."""
+    inspector = ProgramStreamInspector()
+
+    inspector.feed(
+        PACK + _pes(START + b"\x68\x00\x00\x00" + START + H264_SPS + START + b"\x41\x9a\x22")
+    )
+
+    assert inspector.snapshot() is None  # the unreadable PPS is not a set
+    assert (inspector.rejected, inspector.rejection) == (0, None)
+
+    inspector.feed(PACK + _pes(START + H264_PPS + START + b"\x41\x9a\x22"))
+    sets = inspector.snapshot()
+    assert sets is not None and sets.complete
+    assert sets.pps == (H264_PPS,)
+
+
+def test_pending_h264_pps_bytes_are_charged_to_the_cache_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PS-03: the pending list held up to 64 units outside the byte accounting, so a
+    stream that never sent an SPS could park them there uncounted, against no budget
+    at all."""
+    monkeypatch.setattr(mpeg_ps, "_MAX_PARAMETER_SETS_BYTES", 32)
+    inspector = ProgramStreamInspector()
+    elementary = b"".join(START + H264_PPS for _ in range(64))
+
+    inspector.feed(PACK + _pes(elementary))
+
+    held = sum(len(unit) for unit in inspector._h264_pending_pps)
+    assert held <= 32, "the pending list must draw on the same budget the cache does"
+    assert len(inspector._h264_pending_pps) == 8  # 32 bytes at four a unit

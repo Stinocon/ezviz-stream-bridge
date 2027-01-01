@@ -14,9 +14,14 @@ Because the EZVIZ control plane is plaintext custom TCP (measured: no TLS on
 and direction in clear, with no crypto to break.
 
 Logging is layered so secrets need never touch disk:
-  - metadata (always): timestamp, direction, segment size, first bytes hex
-  - payload dumps (opt-in): raw per-direction .bin, replayable
-  - pcap (opt-in): synthetic but Wireshark-openable framing of the relay
+  - metadata (always): timestamp, direction, segment size, first 8 bytes hex —
+    short of the in-band token the camera's :8666 handshake carries
+  - payload dumps (opt-in, --log-payload): raw per-direction .bin, replayable,
+    plus the first 32 bytes in the metadata record; these hold the device
+    serial and most of the token, so treat every dump as secret-bearing
+  - pcap (opt-in, --pcap, off by default): synthetic but Wireshark-openable
+    framing of the relay; like the dumps it records full plaintext, including
+    the static device token
 
 Read-only relay. It changes nothing on the camera or the servers.
 """
@@ -177,11 +182,15 @@ class Relay:
                     stats[f"{key}_bytes"] += len(chunk)
                     stats[f"{key}_segs"] += 1
                     if not first_logged:
+                        # The first bytes carry the camera's serial and most of
+                        # the :8666 token: the always-on metadata preview stops
+                        # short of them, and only --log-payload logs the full 32.
+                        preview = chunk[:32] if self.log_payload else chunk[:8]
                         self.emit({
                             "t": round(time.monotonic() - started, 4),
                             "event": "first-bytes", "conn": conn_id,
                             "dir": "cam->srv" if to_server else "srv->cam",
-                            "detail": chunk[:32].hex(),
+                            "detail": preview.hex(),
                         })
                         first_logged = True
                     if self.log_payload:
@@ -279,7 +288,7 @@ class ReplayServer:
                 turn = self._read_turn(client)
                 self.emit({"t": round(time.monotonic() - started, 4), "event": "cam-turn",
                            "conn": conn_id, "detail": f"turn {index} in={len(turn)}B "
-                           f"head={turn[:16].hex()}"})
+                           f"head={turn[:8].hex()}"})  # 8 bytes: short of the in-band token
                 if cam_dump and turn:
                     cam_dump.write(turn)
                     cam_dump.flush()
@@ -292,7 +301,7 @@ class ReplayServer:
                 client.sendall(message)
                 self.emit({"t": round(time.monotonic() - started, 4), "event": "replay-send",
                            "conn": conn_id, "detail": f"msg {index} out={len(message)}B "
-                           f"head={message[:16].hex()}"})
+                           f"head={message[:8].hex()}"})
                 if self.pcap:
                     self.pcap.write(conn_id, False, message, peer[0], "10.0.0.1", 8666)
 
@@ -301,7 +310,7 @@ class ReplayServer:
             tail = self._read_tail(client)
             self.emit({"t": round(time.monotonic() - started, 4), "event": "replay-tail",
                        "conn": conn_id, "detail": f"after script: {len(tail)}B "
-                       f"head={tail[:24].hex() if tail else '(camera sent nothing / closed)'}"})
+                       f"head={tail[:8].hex() if tail else '(camera sent nothing / closed)'}"})
             if cam_dump and tail:
                 cam_dump.write(tail)
         except OSError as err:
@@ -336,7 +345,8 @@ def main() -> int:
     parser.add_argument("--log-payload", action="store_true",
                         help="also write raw per-direction payload dumps (may contain secrets)")
     parser.add_argument("--pcap", action="store_true",
-                        help="also write a Wireshark-openable transcript pcap")
+                        help="also write a Wireshark-openable transcript pcap "
+                             "(full plaintext; may contain device secrets)")
     parser.add_argument("--upstream", default=None,
                         help="host:port to forward every connection to, resolved "
                              "fresh per connection (e.g. litedev.eu.ezvizlife.com:8666). "

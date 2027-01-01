@@ -7,6 +7,7 @@ clean slate. None of these tests sleep -- the clock is injected.
 
 from __future__ import annotations
 
+import json
 import logging
 import stat
 from importlib import metadata
@@ -572,3 +573,168 @@ def test_a_verification_code_tells_the_proxy_the_command_port_uses_it(
     assert "--verification-code-in-use" in with_code
     assert "--verification-code-in-use" not in without_code
     assert "ZZYYXX" not in with_code
+
+
+class _TmpTokens:
+    """The supervisor only reads `.path` and calls `.ensure()`; files land in tmp."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def ensure(self, *, force: bool = False) -> None:
+        self.last_force = force
+
+
+def _supervisor_at(tmp_path: Path, **options: object) -> Supervisor:
+    """A supervisor whose satellite files land in tmp_path, never in the cwd."""
+    base: dict[str, object] = {
+        "username": "user@example.com",
+        "password": "secret",
+        "region": "apiieu.ezvizlife.com",
+        "cameras": [{"serial": "BB1234567", "port": 8558}],
+    }
+    base.update(options)
+    config = BridgeConfig.from_options(base)
+    return Supervisor(config, _TmpTokens(tmp_path / "ezviz_token.json"))  # type: ignore[arg-type]
+
+
+def test_the_reboot_token_travels_as_a_file_not_a_flag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The secret stays out of the process table, the same rule as every other
+    credential; the proxy gets the path only."""
+    captured: dict[str, list[str]] = {}
+
+    def fake_popen(command: list[str]) -> _FakeProcess:
+        captured["command"] = command
+        return _FakeProcess()
+
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", fake_popen)
+    supervisor = _supervisor_at(tmp_path, reboot_token="s3cret")  # noqa: S106 - a fixture value
+    supervisor._start(supervisor._proxies[0])
+
+    command = captured["command"]
+    assert "--reboot-token-file" in command
+    assert "s3cret" not in command
+    token_file = tmp_path / "ezviz_reboot_token.json"
+    assert json.loads(token_file.read_text(encoding="utf-8")) == {"token": "s3cret"}
+    assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
+
+
+def test_clearing_the_reboot_token_removes_the_file_and_the_flag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A reboot credential on disk that nothing uses is a credential waiting to
+    be read -- same rule as the MQTT credentials file."""
+    captured: dict[str, list[str]] = {}
+
+    def fake_popen(command: list[str]) -> _FakeProcess:
+        captured["command"] = command
+        return _FakeProcess()
+
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", fake_popen)
+    with_token = _supervisor_at(tmp_path, reboot_token="s3cret")  # noqa: S106 - a fixture value
+    with_token._start(with_token._proxies[0])
+    token_file = tmp_path / "ezviz_reboot_token.json"
+    assert token_file.exists()
+
+    without = _supervisor_at(tmp_path)
+    without._start(without._proxies[0])
+    assert not token_file.exists()
+    assert "--reboot-token-file" not in captured["command"]
+
+
+def test_the_mqtt_tls_flag_reaches_the_telemetry_command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured: dict[str, list[str]] = {}
+
+    def fake_popen(command: list[str]) -> _FakeProcess:
+        captured["command"] = command
+        return _FakeProcess()
+
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", fake_popen)
+    supervisor = _supervisor_at(tmp_path, mqtt_host="core-mosquitto", mqtt_tls=True)
+    supervisor._start(supervisor._telemetry)  # type: ignore[arg-type]
+    assert "--mqtt-tls" in captured["command"]
+
+    plain = _supervisor_at(tmp_path, mqtt_host="core-mosquitto")
+    plain._start(plain._telemetry)  # type: ignore[arg-type]
+    assert "--mqtt-tls" not in captured["command"]
+
+
+class _FakeResponse:
+    status = 200
+
+    def __enter__(self) -> _FakeResponse:
+        return self
+
+    def __exit__(self, *_args: object) -> bool:
+        return False
+
+
+class _TerminatingProcess(_FakeProcess):
+    def __init__(self) -> None:
+        self.terminated = False
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+
+def test_a_wedged_proxy_is_restarted_after_repeated_failed_probes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Liveness alone never restarts a proxy that is alive but not serving:
+    three failed /status probes terminate it, and the ordinary exit accounting
+    brings it back through the backoff."""
+    caplog.set_level(logging.ERROR)
+    process = _TerminatingProcess()
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", lambda command: process)
+
+    def failing_urlopen(url: str, timeout: float | None = None) -> _FakeResponse:
+        raise OSError("connection refused")
+
+    supervisor = _supervisor_at(tmp_path)
+    supervisor._urlopen = failing_urlopen  # type: ignore[assignment]
+    clock = [0.0]
+    supervisor._now = lambda: clock[0]
+    proxy = supervisor._proxies[0]
+    supervisor._start(proxy)
+
+    for step in range(1, 4):
+        clock[0] = 61.0 * step
+        supervisor._reconcile()
+
+    assert process.terminated
+    assert any("health probes" in record.getMessage() for record in caplog.records)
+
+
+def test_a_healthy_proxy_is_left_alone_and_the_probe_interval_is_respected(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    process = _TerminatingProcess()
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", lambda command: process)
+    probes: list[str] = []
+
+    def healthy_urlopen(url: str, timeout: float | None = None) -> _FakeResponse:
+        probes.append(url)
+        return _FakeResponse()
+
+    supervisor = _supervisor_at(tmp_path)
+    supervisor._urlopen = healthy_urlopen  # type: ignore[assignment]
+    clock = [0.0]
+    supervisor._now = lambda: clock[0]
+    proxy = supervisor._proxies[0]
+    supervisor._start(proxy)
+
+    clock[0] = 61.0
+    supervisor._reconcile()
+    clock[0] = 62.0  # inside the interval: no second probe
+    supervisor._reconcile()
+    clock[0] = 122.0
+    supervisor._reconcile()
+
+    assert len(probes) == 2
+    assert all(url.endswith(":8558/status") for url in probes)
+    assert not process.terminated
+    assert proxy.health_failures == 0

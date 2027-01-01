@@ -29,6 +29,10 @@ from ezviz_stream_bridge.session import (
 )
 from ezviz_stream_bridge.token import SESSION_REJECTED_EXIT
 
+# The shared secret the reboot tests configure on the server and send as a header.
+REBOOT_TOKEN = "test-reboot-token"  # noqa: S105 - a fixture value, not a credential
+_REBOOT_HEADERS = {"X-Reboot-Token": REBOOT_TOKEN}
+
 
 @pytest.fixture
 def server() -> ProxyServer:
@@ -887,7 +891,9 @@ def test_the_reboot_endpoint_asks_the_camera_to_restart(
 
     The reboot a dry camera may need -- the cloud accepts the request, the
     camera restarts, and the next LAN attempt meets it in the state where its
-    first command-port login has been observed to reach the encoder.
+    first command-port login has been observed to reach the encoder. The endpoint
+    requires the shared secret the reboot_token option configures, sent as the
+    X-Reboot-Token header.
     """
     caplog.set_level(logging.INFO)
     requested: list[str] = []
@@ -900,9 +906,10 @@ def test_the_reboot_endpoint_asks_the_camera_to_restart(
     result, thread = _serve(monkeypatch, tmp_path)
     server = result["server"]
     server.client = RebootClient()  # type: ignore[assignment]
+    server.reboot_token = REBOOT_TOKEN
     try:
         conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
-        conn.request("POST", "/reboot")
+        conn.request("POST", "/reboot", headers=_REBOOT_HEADERS)
         response = conn.getresponse()
         body = response.read()
     finally:
@@ -928,9 +935,10 @@ def test_a_camera_that_refuses_the_reboot_gets_a_502(
     result, thread = _serve(monkeypatch, tmp_path)
     server = result["server"]
     server.client = RefusingClient()  # type: ignore[assignment]
+    server.reboot_token = REBOOT_TOKEN
     try:
         conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
-        conn.request("POST", "/reboot")
+        conn.request("POST", "/reboot", headers=_REBOOT_HEADERS)
         response = conn.getresponse()
         response.read()
     finally:
@@ -978,9 +986,10 @@ def test_the_reboot_endpoint_can_target_one_of_the_kits_own_serials(
     server = result["server"]
     server.serial = "BK2099082-BK2096757"
     server.client = RebootClient()  # type: ignore[assignment]
+    server.reboot_token = REBOOT_TOKEN
     try:
         conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
-        conn.request("POST", "/reboot?serial=BK2099082")
+        conn.request("POST", "/reboot?serial=BK2099082", headers=_REBOOT_HEADERS)
         response = conn.getresponse()
         response.read()
     finally:
@@ -1005,9 +1014,10 @@ def test_the_reboot_endpoint_refuses_a_serial_this_camera_does_not_own(
     result, thread = _serve(monkeypatch, tmp_path)
     server = result["server"]
     server.client = RebootClient()  # type: ignore[assignment]
+    server.reboot_token = REBOOT_TOKEN
     try:
         conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
-        conn.request("POST", "/reboot?serial=DD0000000")
+        conn.request("POST", "/reboot?serial=DD0000000", headers=_REBOOT_HEADERS)
         response = conn.getresponse()
         response.read()
     finally:
@@ -1017,3 +1027,109 @@ def test_the_reboot_endpoint_refuses_a_serial_this_camera_does_not_own(
 
     assert response.status == 404
     assert requested == []
+
+
+def test_the_reboot_endpoint_refuses_every_request_without_a_configured_token(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """No reboot_token option: the endpoint refuses, and the log names the option.
+
+    The stream on the port is unauthenticated by design, but a reboot mutates a
+    physical device, and a header-less POST needs no CORS preflight -- so the
+    default must be refused, not open.
+    """
+    caplog.set_level(logging.INFO)
+    result, thread = _serve(monkeypatch, tmp_path)
+    server = result["server"]
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.request("POST", "/reboot")
+        response = conn.getresponse()
+        response.read()
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+
+    assert response.status == 403
+    assert "reboot_token" in caplog.text
+
+
+def test_the_reboot_endpoint_refuses_a_wrong_token_without_logging_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A wrong guess is refused, and the guessed value never reaches the log."""
+    caplog.set_level(logging.INFO)
+    result, thread = _serve(monkeypatch, tmp_path)
+    server = result["server"]
+    server.reboot_token = REBOOT_TOKEN
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.request("POST", "/reboot", headers={"X-Reboot-Token": "wrong-guess"})
+        response = conn.getresponse()
+        response.read()
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+
+    assert response.status == 403
+    assert "wrong-guess" not in caplog.text
+
+
+def test_the_status_answer_closes_the_connection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The response is EOF-delimited (no length, no chunked), so the socket must close.
+
+    Sending the header "Connection: close" alone does not close anything -- the
+    stdlib derives close_connection from the request, never the response -- and
+    without an explicit close the handler would park in readline() until the
+    30 s request timeout. Reading to EOF within 3 s pins the real behavior.
+    """
+    result, thread = _serve(monkeypatch, tmp_path)
+    server = result["server"]
+    try:
+        with socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=5) as sock:
+            sock.settimeout(3)
+            sock.sendall(b"GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            received = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                received += chunk
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+
+    assert received.startswith(b"HTTP/1.1 200")
+
+
+def test_a_post_body_is_drained_and_never_parsed_as_a_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A body the endpoint never looks at must not become the next request line."""
+    caplog.set_level(logging.DEBUG)
+    result, thread = _serve(monkeypatch, tmp_path)
+    server = result["server"]
+
+    class RebootClient:
+        def reboot_camera(self, serial: str, **_kwargs: object) -> bool:
+            return True
+
+    server.client = RebootClient()  # type: ignore[assignment]
+    server.reboot_token = REBOOT_TOKEN
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.request("POST", "/reboot", body=b"GET /status HTTP/1.1\r\n", headers=_REBOOT_HEADERS)
+        response = conn.getresponse()
+        response.read()
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+
+    assert response.status == 200
+    assert "Bad request syntax" not in caplog.text

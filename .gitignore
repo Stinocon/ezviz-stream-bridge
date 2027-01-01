@@ -33,6 +33,17 @@ pagelist*.json
 fullscan*.txt
 *.log
 
+# Research and tool artifacts that carry session bytes (see research/README.md:
+# captures "must never enter a repository") -- payload dumps, CONNECT replays,
+# relay transcripts, recorded server scripts.
+*.bin
+*.hex
+*.jsonl
+replay.json
+
+# Local agent state (memory, decisions, verify gates); never project content.
+.pi/
+
 # Python
 __pycache__/
 *.py[cod]

@@ -69,9 +69,10 @@ from .config import (
     TELEMETRY_POLL_INTERVAL_DEFAULT,
     ConfigError,
     valid_discovery_prefix,
+    valid_serial,
 )
 from .device_adapter import CloudCameras
-from .log import configure_logging
+from .log import configure_logging, single_line
 from .telemetry_model import (
     BRIDGE_AVAILABILITY_TOPIC,
     DEFAULT_DISCOVERY_PREFIX,
@@ -239,8 +240,12 @@ class Telemetry:
         if serial is None:
             return
         now = self._now()
-        self._last_alert_at[serial] = now
         with self._motion_lock:
+            # The mapping is written here on the push thread and read on the
+            # loop's thread (_expire_motion, _publish_status): every access
+            # takes this lock, or a push landing mid-iteration raises
+            # "dictionary changed size during iteration" and costs a pass.
+            self._last_alert_at[serial] = now
             self._pending_motion.add(serial)
         if now - self._last_push_poll_at >= PUSH_POLL_DEBOUNCE:
             # One immediate pass refreshes the alarm fields; further pushes in
@@ -286,7 +291,14 @@ class Telemetry:
                     )
                 return
 
-        _LOGGER.warning("Ignored a command I cannot run: %s <- %r", topic, payload)
+        # Flattened like every other client-controlled value: a topic level may
+        # legally carry control characters, and the log must not lend a publisher
+        # a line of its own (the proxy learned the same lesson for headers).
+        _LOGGER.warning(
+            "Ignored a command I cannot run: %s <- %s",
+            single_line(topic),
+            single_line(payload),
+        )
 
     def tick(self) -> None:
         """One pass of the loop: apply commands, publish queued motion, expire, poll."""
@@ -343,18 +355,24 @@ class Telemetry:
     def _expire_motion(self) -> None:
         """Turn off the motion entities whose window has closed.
 
-        The mapping is snapshotted and re-checked before each deletion: `on_push`
-        may re-arm a serial on its own thread while this runs, and a serial that
-        was refreshed must not lose its fresh timestamp to an expiry computed
-        from the old one.
+        `on_push` re-arms serials on its own thread, so the mapping is only
+        touched under the motion lock -- a serial refreshed mid-pass keeps its
+        fresh timestamp, and the iteration cannot raise on a concurrent write.
         """
         now = self._now()
-        for serial, alerted_at in list(self._last_alert_at.items()):
-            if self._last_alert_at.get(serial) != alerted_at:
-                continue  # re-armed by a push in the meantime
-            if not motion_should_be_off(alerted_at, now, self._motion_off_delay):
-                continue
-            del self._last_alert_at[serial]
+        # The whole snapshot-and-delete runs under the motion lock, which
+        # on_push also takes for its write: the re-check against a re-armed
+        # serial is then unnecessary -- the push either landed before this
+        # pass (and its fresh timestamp is what this pass reads) or waits for
+        # it. The publishes stay outside the lock: they are network I/O.
+        expired: list[str] = []
+        with self._motion_lock:
+            for serial, alerted_at in list(self._last_alert_at.items()):
+                if not motion_should_be_off(alerted_at, now, self._motion_off_delay):
+                    continue
+                del self._last_alert_at[serial]
+                expired.append(serial)
+        for serial in expired:
             # Not retained: a restart must not inherit a motion that may be
             # minutes old -- the official integration's sensor is equally
             # worthless after a gap, but here the gap is visible instead of
@@ -436,7 +454,8 @@ class Telemetry:
             self._publish([availability_message(serial, online=False)])
             return
 
-        motion_active = serial in self._last_alert_at
+        with self._motion_lock:
+            motion_active = serial in self._last_alert_at
         # The poll is also a motion source. `Motion_Trigger` is the same
         # tz-aware, sixty-second-fresh signal the official integration ran its
         # motion on for years -- and, for accounts whose push channel delivers
@@ -450,12 +469,13 @@ class Telemetry:
         # sees the alarm first opens the window; both share the expiry clock.
         if status.get("Motion_Trigger"):
             age = status.get("Seconds_Last_Trigger")
-            if age is None or not isinstance(age, (int, float)) or age < 0:
-                self._last_alert_at[serial] = self._now()
-                motion_active = True
-            elif age <= self._motion_off_delay:
-                self._last_alert_at[serial] = self._now() - age
-                motion_active = True
+            with self._motion_lock:
+                if age is None or not isinstance(age, (int, float)) or age < 0:
+                    self._last_alert_at[serial] = self._now()
+                    motion_active = True
+                elif age <= self._motion_off_delay:
+                    self._last_alert_at[serial] = self._now() - age
+                    motion_active = True
         self._publish(
             discovery_messages(status, discovery_prefix=self._discovery_prefix)
         )
@@ -525,6 +545,18 @@ def _discovery_prefix_arg(text: str) -> str:
         raise argparse.ArgumentTypeError(str(err)) from err
 
 
+def _serial_arg(text: str) -> str:
+    """The configuration's serial rule, at the command-line door too.
+
+    A serial is interpolated into MQTT topic strings, so a hand-typed
+    `--serial 'x/#'` would publish to topics the configuration door refuses.
+    """
+    try:
+        return valid_serial(text)
+    except ConfigError as err:
+        raise argparse.ArgumentTypeError(str(err)) from err
+
+
 def _positive_seconds(text: str) -> float:
     """A duration argument that is a finite, strictly positive number of seconds.
 
@@ -550,12 +582,23 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         description="Publish EZVIZ camera status and alarms to a local MQTT broker.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("--serial", action="append", required=True, dest="serials")
+    parser.add_argument(
+        "--serial", action="append", required=True, dest="serials", type=_serial_arg
+    )
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--region", default=DEFAULT_REGION)
     parser.add_argument("--log-level", default="info")
     parser.add_argument("--mqtt-host", required=True)
     parser.add_argument("--mqtt-port", type=int, default=1883)
+    parser.add_argument(
+        "--mqtt-tls",
+        action="store_true",
+        help=(
+            "wrap the broker connection in TLS (system CAs); needed for any broker "
+            "reached over the network, where credentials and state would otherwise "
+            "travel in cleartext"
+        ),
+    )
     parser.add_argument(
         "--mqtt-credentials-file",
         type=Path,
@@ -611,6 +654,10 @@ def _read_published_serials(path: Path | None) -> set[str]:
 
     Read defensively on purpose: a missing file is a first run, and a damaged one
     is the same as a first run -- no retirements -- rather than a start-up crash.
+    Every entry goes through the configuration's own serial rule (valid_serial):
+    the file is a door a serial enters through, and the doors must not disagree --
+    an entry that is not a serial would otherwise be interpolated into MQTT topic
+    strings, metacharacters and all.
     """
     if path is None:
         return set()
@@ -620,7 +667,15 @@ def _read_published_serials(path: Path | None) -> set[str]:
         return set()
     if not isinstance(data, list):
         return set()
-    return {str(item) for item in data if isinstance(item, str) and item}
+    serials: set[str] = set()
+    for item in data:
+        if not isinstance(item, str) or not item:
+            continue
+        try:
+            serials.add(valid_serial(item))
+        except ConfigError:
+            _LOGGER.warning("Ignoring a published-serials entry that is not a serial: %r", item)
+    return serials
 
 
 def _write_published_serials(path: Path | None, serials: set[str]) -> None:
@@ -879,7 +934,16 @@ def _run_until_stopped(
         now = time.monotonic()
 
         if push is not None:
-            failure = watch.decide(push, now)
+            try:
+                failure = watch.decide(push, now)
+            except Exception as err:  # noqa: BLE001 - a wedged worker is a reason to exit
+                # decide() calls into the push worker; an unexpected exception
+                # there must not propagate out of main and skip _shutdown (no
+                # OFFLINE goodbyes, no broker disconnect). Exit 1: the supervisor
+                # restarts with its capped backoff, same as any other failure.
+                _LOGGER.error("The push watch failed (%s): restarting the telemetry.", err)
+                exit_code = 1
+                break
             push_state = watch.push_state
         else:
             failure = None
@@ -1067,6 +1131,12 @@ def _connect_broker(
     broker.on_message = on_message
     if username:
         broker.username_pw_set(username, password)
+    if args.mqtt_tls:
+        # System CAs, server hostname checked: the default context paho builds.
+        # Without this the broker credentials and every camera state travel in
+        # cleartext to whatever host mqtt_host names.
+        broker.tls_set()
+        _LOGGER.info("MQTT broker connection wrapped in TLS.")
     broker.will_set(BRIDGE_AVAILABILITY_TOPIC, OFFLINE, retain=True)
 
     try:

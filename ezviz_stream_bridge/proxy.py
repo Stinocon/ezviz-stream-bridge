@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hmac
 import itertools
 import json
 import logging
@@ -49,7 +50,7 @@ from pyezvizapi.exceptions import PyEzvizError
 from . import __version__, parameter_cache
 from .hub import StreamHub, Subscription
 from .lan import LanSession
-from .log import configure_logging, level_for
+from .log import configure_logging, level_for, single_line
 from .session import (
     DEFAULT_AUDIO_WINDOW,
     DEFAULT_FIRST_VIDEO_TIMEOUT,
@@ -73,6 +74,11 @@ PEER_POLL_INTERVAL = 0.5
 # itself: once the stream is under way the handler writes, and a slow consumer is the
 # subscriber buffer's business, not this one.
 REQUEST_READ_TIMEOUT = 30.0
+
+# The largest request body do_POST will read and discard. A reboot request carries no
+# body at all; the bound exists so a client announcing a huge Content-Length is not
+# read indefinitely -- the connection closes after the response either way.
+_MAX_REQUEST_BODY_BYTES = 64 * 1024
 
 # How long a new VTM session is withheld after a wake-up that did not deliver. A timeout
 # means the camera went offline mid-stream and is back to sleep; no video within the budget
@@ -136,6 +142,7 @@ class ProxyServer(ThreadingHTTPServer):
         media_key: str | None = None,
         prefer_lan: bool = False,
         verification_code_in_use: bool = False,
+        reboot_token: str | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -152,6 +159,9 @@ class ProxyServer(ThreadingHTTPServer):
         # Whether the media key the proxy holds was typed into the camera's options as its
         # verification code: the command-port login wants that code, not the cloud's key.
         self.verification_code_in_use = verification_code_in_use
+        # The shared secret POST /reboot requires, or None when no reboot_token option
+        # is configured -- in which case the endpoint refuses every request (403).
+        self.reboot_token = reboot_token
         self._now = monotonic
         self._sleep = sleep
         self._started_at = monotonic()
@@ -439,17 +449,6 @@ _LOGGABLE_HEADERS = frozenset(
     {"user-agent", "host", "accept", "range", "referer", "connection", "content-length"}
 )
 
-
-def _single_line(value: str) -> str:
-    """Flatten a header value onto one line.
-
-    A folded (obs-fold) header survives `http.client`'s parser with its CRLF
-    embedded, so a client can put arbitrary text -- fake timestamps, fake
-    severities, fake events -- into lines the log would then carry as its own.
-    One flattened line says what the client sent without lending it a line.
-    """
-    return " ".join(value.split())
-
 # How a session's abort reason reads in the connection log.
 _REASONS = {
     "client gone": "client disconnected",
@@ -602,6 +601,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802, PLR0912, PLR0915 - one complete HTTP lifecycle
         server = cast(ProxyServer, self.server)
+        # One answer per connection, always: the response carries no Content-Length
+        # and no chunked encoding, so the body is EOF-delimited and the socket must
+        # actually close when the handler returns. Sending the header "Connection:
+        # close" alone does not do it -- the stdlib derives close_connection from the
+        # request, never from the response -- and without this line the handler would
+        # loop back into readline() and park until the socket timeout.
+        self.close_connection = True
         path = urlparse(self.path).path
         if path.rstrip("/") == "/status":
             # Logged like a stream connection, so a probe of the port is visible in the log
@@ -610,7 +616,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 "[HTTP] conn=%d status from=%s ua=%s",
                 server.next_id(),
                 self.client_address[0],
-                _single_line(self.headers.get("User-Agent", "-")),
+                single_line(self.headers.get("User-Agent", "-")),
             )
             # The status client going away mid-answer is the same outcome as a stream
             # client that disconnects, and at status size there is nothing worth a log line.
@@ -628,7 +634,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         peer = f"{self.client_address[0]}:{self.client_address[1]}"
         # Flattened: a folded User-Agent carries the CRLFs that would forge log lines,
         # and this line is the one every diagnosis starts from.
-        user_agent = _single_line(self.headers.get("User-Agent", "-"))
+        user_agent = single_line(self.headers.get("User-Agent", "-"))
         active = server.opened()
         started = time.monotonic()
         _LOGGER.info(
@@ -649,7 +655,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if name.lower() not in _LOGGABLE_HEADERS:
                     _LOGGER.debug("[HTTP] conn=%d header %s: <redacted>", conn_id, name)
                     continue
-                _LOGGER.debug("[HTTP] conn=%d header %s: %s", conn_id, name, _single_line(value))
+                _LOGGER.debug("[HTTP] conn=%d header %s: %s", conn_id, name, single_line(value))
 
         subscription: Subscription | None = None
         stop_watching = threading.Event()
@@ -731,9 +737,37 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         server = cast(ProxyServer, self.server)
+        self.close_connection = True
+        self._drain_request_body()
         path = urlparse(self.path).path
         if path.rstrip("/") != "/reboot":
             self.send_error(404, "Not found")
+            return
+        conn_id = server.next_id()
+        if server.reboot_token is None:
+            # No shared secret configured: the endpoint refuses, and the log names
+            # the option that arms it. The stream on this port is unauthenticated by
+            # design, but a reboot is a state-changing action on a physical device --
+            # and a POST with no custom headers is a CORS "simple request", so a web
+            # page visited by anyone on the LAN could drive it without any preflight.
+            _LOGGER.error(
+                "[HTTP] conn=%d reboot refused from=%s: no reboot_token is configured; "
+                "set the add-on's reboot_token option to enable POST /reboot",
+                conn_id,
+                self.client_address[0],
+            )
+            self.send_error(403, "Reboot is disabled: set the reboot_token option")
+            return
+        presented = (self.headers.get("X-Reboot-Token") or "").encode("utf-8")
+        if not hmac.compare_digest(presented, server.reboot_token.encode("utf-8")):
+            # Constant-time, and the presented value is never logged: it is a
+            # credential guess, and the log is the one place users are asked to paste.
+            _LOGGER.warning(
+                "[HTTP] conn=%d reboot refused from=%s: wrong or missing X-Reboot-Token header",
+                conn_id,
+                self.client_address[0],
+            )
+            self.send_error(403, "Wrong or missing X-Reboot-Token header")
             return
         target = server.serial
         requested = (parse_qs(urlparse(self.path).query).get("serial") or [None])[0]
@@ -742,7 +776,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             return
         if requested is not None:
             target = requested
-        conn_id = server.next_id()
         _LOGGER.info(
             "[HTTP] conn=%d reboot requested for %s from=%s",
             conn_id,
@@ -769,6 +802,31 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
+
+    def _drain_request_body(self) -> None:
+        """Read and discard the request body, within a bound.
+
+        do_POST never looks at a body, but a client that sent one and kept the
+        connection open would have its leftover bytes parsed as the next request
+        line. The connection closes after this response either way
+        (close_connection is set), so a body over the bound is simply not read.
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return
+        if length <= 0 or length > _MAX_REQUEST_BODY_BYTES:
+            return
+        try:
+            remaining = length
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            # A client that stops mid-body is gone; there is nothing to drain.
+            pass
 
     def _send_status(self, server: ProxyServer) -> None:
         """A small JSON status on the same port as the stream, for whoever mapped it.
@@ -814,7 +872,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _LOGGER.debug(
                 "[HTTP] from=%s %s",
                 self.client_address[0],
-                format % args,
+                # Flattened like every other client-controlled value: the stdlib's
+                # messages embed the raw request line, and the log must not carry
+                # control bytes a probe chose to send.
+                single_line(format % args),
             )
 
 
@@ -934,6 +995,15 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             "options: the credential a command-port login wants"
         ),
     )
+    parser.add_argument(
+        "--reboot-token-file",
+        type=Path,
+        default=None,
+        help=(
+            "JSON file holding the shared secret POST /reboot requires in its "
+            "X-Reboot-Token header; without it the endpoint refuses every request"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -961,6 +1031,25 @@ def _load_media_key(path: Path, serial: str) -> str | None:
         )
         return None
     return value
+
+
+def _load_reboot_token(path: Path | None) -> str | None:
+    """The shared secret for POST /reboot, or None when the endpoint stays refused.
+
+    Read from a file rather than the command line, the same rule as every other
+    credential: a value on the argv would sit in the process table. A file that
+    cannot be read or holds no non-empty string means None -- refused, not open.
+    """
+    if path is None:
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    token = data.get("token")
+    return token if isinstance(token, str) and token else None
 
 
 def _stop_serving(server: ProxyServer) -> None:
@@ -1017,6 +1106,13 @@ def main(argv: list[str] | None = None) -> int:
             args.media_key_file,
         )
 
+    reboot_token = _load_reboot_token(args.reboot_token_file)
+    if args.reboot_token_file and reboot_token is None:
+        _LOGGER.warning(
+            "No usable reboot token in %s: POST /reboot will refuse every request (403).",
+            args.reboot_token_file,
+        )
+
     try:
         client = _load_client(args.token_file, args.region)
     except PyEzvizError as err:
@@ -1038,6 +1134,7 @@ def main(argv: list[str] | None = None) -> int:
             media_key=media_key,
             prefer_lan=args.prefer_lan,
             verification_code_in_use=args.verification_code_in_use,
+            reboot_token=reboot_token,
         )
     except OSError as err:
         _LOGGER.error("Could not bind proxy to %s:%d: %s", args.host, args.port, err)

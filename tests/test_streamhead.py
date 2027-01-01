@@ -8,6 +8,7 @@ decoded but unusable, and not decodable at all.
 from __future__ import annotations
 
 import base64
+import time
 
 from ezviz_stream_bridge import streamhead
 
@@ -128,3 +129,48 @@ def test_an_embedded_scan_still_refuses_sets_that_do_not_read() -> None:
     info = bytes.fromhex("494d4b48") + b"\x00" * 20
 
     assert streamhead.parameter_sets(info + b"\x67\xff\x00\x1e\x95" + b"\x68\xee\x31\x12") is None
+
+
+def test_an_h264_sps_that_does_not_read_is_not_a_set() -> None:
+    """PS-02: the profile byte was the whole bar, and one encrypted body in sixteen
+    still clears it. A set whose fields do not read is refused on both paths the
+    head is read by -- the Annex-B one and the embedded scan."""
+    scrambled = H264_SPS[:2] + bytes((i * 151 + 89) & 0xFF for i in range(len(H264_SPS) - 2))
+
+    assert streamhead.parameter_sets(_annex_b(scrambled, H264_PPS)) is None
+    assert streamhead.parameter_sets(_annex_b(H264_SPS, b"\x68\x00\x00\x00")) is None
+
+
+def test_an_embedded_h264_sps_that_does_not_read_is_refused() -> None:
+    """PS-02 in the IMKH structure: the scan starts the sets where a clear SPS header
+    with a real profile byte sits, and a body behind it that does not read is not the
+    set the structure carries."""
+    info = bytes.fromhex("494d4b48") + b"\x00" * 20
+    scrambled = H264_SPS[:2] + bytes((i * 151 + 89) & 0xFF for i in range(len(H264_SPS) - 2))
+
+    assert streamhead.parameter_sets(info + scrambled + H264_PPS) is None
+
+
+def test_a_head_larger_than_the_bound_is_refused() -> None:
+    """HEAD-02: the head is untrusted input no protocol bounds, and the reader used to
+    decode and scan all of it. A head no camera sends is refused rather than parsed --
+    the same None the rest of this module answers everything unusable with."""
+    within = base64.b64encode(b"\x41" * (64 * 1024)).decode("ascii")
+    assert streamhead.decode(within) == b"\x41" * (64 * 1024)
+
+    oversized = base64.b64encode(b"\x41" * (64 * 1024 + 1)).decode("ascii")
+    assert streamhead.decode(oversized) is None
+    assert streamhead.read(oversized) is None
+    # Refused before the decode even runs, for a text no bounded head can come from.
+    assert streamhead.decode("A" * 200_000) is None
+
+
+def test_a_head_full_of_pps_shaped_bytes_is_bounded() -> None:
+    """F5: the embedded-set scan used to re-parse a growing prefix per candidate
+    position -- O(n^2) over an untrusted head. Candidate attempts are capped now;
+    this head must answer quickly and refuse."""
+    sps_header = b"\x67\x42"  # type 7 + a real profile byte, so the scan engages
+    head = sps_header + b"\x68" * 4000 + b"\x00" * 100
+    started = time.monotonic()
+    assert streamhead.parameter_sets(head) is None
+    assert time.monotonic() - started < 5.0

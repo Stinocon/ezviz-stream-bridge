@@ -493,6 +493,39 @@ def test_a_video_pes_whose_payload_opens_with_noise_is_not_fed_to_the_decryptor(
     # The fake passes through as it arrived, and every real set still decrypts.
     assert _elementary(decrypted) == fake[9:] + b"".join(START + unit for unit in units)
 
+
+# -- a delimiter's leading zeros can run longer than one AES block ------------------------------
+
+
+def test_a_legal_zero_run_longer_than_a_block_opens_a_start_code() -> None:
+    """DECRYPT-02: the leading-zero scan was capped at sixteen, and a payload whose
+    delimiter ran longer -- Annex-B allows as many zeros as it likes -- read as
+    noise and skipped decryption entirely. The window is larger now, and still
+    bounded: a payload of nothing but zeros decides nothing."""
+    for zeros in (2, 15, 16, 17, 40, 63):
+        assert decrypt_module._opens_with_start_code(b"\x00" * zeros + b"\x01\x67\x42")
+    assert not decrypt_module._opens_with_start_code(b"\x00" * 64)
+    assert not decrypt_module._opens_with_start_code(b"\x00" * 70 + b"\x01\x67")
+
+    decryptor = NalBodyDecryptor(KEY, nalu_header_size=1)
+    assert decryptor.wants_payload(b"\x00" * 40 + b"\x01" + b"\x67\x42\x00\x1e")
+    assert not decryptor.wants_payload(b"\x41" * 40)
+
+
+def test_a_ps_payload_opening_with_a_long_zero_run_is_decrypted() -> None:
+    """The regression as the stream sees it: a camera may frame its keyframe behind a
+    delimiter with more leading zeros than one AES block, and the gate used to wave
+    such a payload through as if it were not the decryptor's -- serving the NAL
+    behind it as the ciphertext it arrived as."""
+    delimiter = b"\x00" * 20 + b"\x01"
+    clear = delimiter + SLICE_LONG
+    encrypted = delimiter + SLICE_LONG[:2] + _encrypt_body(SLICE_LONG[2:])
+
+    decrypted = decrypt_ps(PACK + _pes(encrypted), KEY)
+
+    assert _elementary(decrypted) == clear
+
+
 # -- a payload that continues a NAL the state machine is already inside --------------------------
 
 

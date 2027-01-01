@@ -9,16 +9,18 @@ would fill the add-on log and keep waking the camera.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import signal
 import subprocess
 import sys
 import time
+import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from types import FrameType
+from typing import Any
 
 from pyezvizapi.client import EzvizClient
 
@@ -52,6 +54,19 @@ SHUTDOWN_GRACE = 10.0
 # After SIGKILL, only long enough to reap the child. A killed process cannot refuse.
 SHUTDOWN_KILL_GRACE = 2.0
 
+# How often a running camera proxy is asked "are you still serving": a GET of its
+# own /status on the loopback. A proxy that is alive but wedged -- a handler
+# deadlocked on the hub, an FFmpeg that will not die -- never exits on its own,
+# and process liveness alone would leave a camera dark for weeks while the log
+# says "proxy up". The interval is deliberately slow: every probe is logged by
+# the proxy like any other connection.
+HEALTH_CHECK_INTERVAL = 60.0
+# One probe's budget. A proxy mid-teardown can take a moment to answer.
+HEALTH_CHECK_TIMEOUT = 5.0
+# Consecutive failed probes before the proxy is terminated and comes back through
+# the normal backoff: one slow answer is not a wedge.
+HEALTH_CHECK_FAILURES = 3
+
 
 @dataclass
 class _Proxy:
@@ -73,6 +88,10 @@ class _Proxy:
     # next start's token check may not lean on a recent one, which would bless the
     # very session the cloud just refused.
     needs_login: bool = field(default=False, repr=False)
+    # Consecutive failed /status probes, and when the last one ran: the health
+    # check's own bookkeeping, reset by the first healthy answer.
+    health_failures: int = field(default=0, repr=False)
+    last_health_at: float = field(default=0.0, repr=False)
 
     @property
     def label(self) -> str:
@@ -106,12 +125,15 @@ PARAMETER_SETS_NAME = "ezviz_parameter_sets.json"
 # The serials the telemetry last discovered, so a camera removed from the options
 # has its Home Assistant entities retired on the next start.
 PUBLISHED_SERIALS_NAME = "ezviz_published_serials.json"
+# The shared secret POST /reboot requires, when the reboot_token option is set.
+# A credential in its own right: owner-only, beside the token, off the command line.
+REBOOT_TOKEN_NAME = "ezviz_reboot_token.json"  # noqa: S105 - a file name, not a secret
 
 
 class Supervisor:
     """Starts the proxies and supervises them until asked to stop."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - one keyword per dependency the tests inject
         self,
         config: BridgeConfig,
         token_store: TokenStore,
@@ -119,6 +141,7 @@ class Supervisor:
         executable: str = sys.executable,
         monotonic: Callable[[], float] = time.monotonic,
         media_keys: MediaKeyStore | None = None,
+        urlopen: Callable[..., Any] = urllib.request.urlopen,
     ) -> None:
         self._config = config
         self._tokens = token_store
@@ -126,6 +149,7 @@ class Supervisor:
         # this interpreter. Kept injectable for tests.
         self._executable = executable
         self._now = monotonic  # injected so tests do not have to sleep
+        self._urlopen = urlopen  # injected so the health probe tests answer offline
         self._proxies = [_Proxy(camera=camera) for camera in config.cameras]
         # One telemetry process when an MQTT broker is configured; None keeps the
         # add-on exactly where it was for anyone who only wants video.
@@ -142,6 +166,7 @@ class Supervisor:
         self._mqtt_credentials = beside / MQTT_CREDENTIALS_NAME
         self._published_serials = beside / PUBLISHED_SERIALS_NAME
         self._parameter_sets = beside / PARAMETER_SETS_NAME
+        self._reboot_token = beside / REBOOT_TOKEN_NAME
 
     def run(self) -> int:
         """Supervise until a signal asks for shutdown. Returns a process exit code."""
@@ -216,6 +241,7 @@ class Supervisor:
                 # account the first one already said is unusable.
                 return
             if proxy.running:
+                self._health_check(proxy)
                 continue
 
             exited = proxy.process
@@ -234,6 +260,44 @@ class Supervisor:
                 continue
 
             self._start(proxy)
+
+    def _health_check(self, proxy: _Proxy) -> None:
+        """Probe a running camera proxy's /status; terminate it after repeated failures.
+
+        Only the camera proxies answer HTTP -- the telemetry process has no port and
+        is left to its own exit codes. The probe goes to 127.0.0.1: the proxy binds
+        0.0.0.0 for its consumers, and the supervisor shares its network namespace.
+        A proxy that answers stays alone; one that stops answering is terminated and
+        comes back through the ordinary exit accounting and backoff, so a wedge costs
+        one restart instead of a dark camera for weeks.
+        """
+        process = proxy.process
+        if proxy.camera is None or process is None or not proxy.running:
+            return
+        now = self._clock()
+        if now - proxy.last_health_at < HEALTH_CHECK_INTERVAL:
+            return
+        proxy.last_health_at = now
+        try:
+            with self._urlopen(
+                f"http://127.0.0.1:{proxy.camera.port}/status", timeout=HEALTH_CHECK_TIMEOUT
+            ) as response:
+                healthy = response.status == HTTPStatus.OK
+        except Exception:  # noqa: BLE001 - any probe failure counts the same
+            healthy = False
+        if healthy:
+            proxy.health_failures = 0
+            return
+        proxy.health_failures += 1
+        if proxy.health_failures < HEALTH_CHECK_FAILURES:
+            return
+        _LOGGER.error(
+            "%s: %d health probes of /status failed; restarting the proxy.",
+            proxy.label,
+            proxy.health_failures,
+        )
+        proxy.health_failures = 0
+        process.terminate()
 
     def _note_exit(self, proxy: _Proxy, exited: subprocess.Popen[bytes]) -> None:
         """Account for a proxy that has stopped, and schedule the retry.
@@ -374,7 +438,7 @@ class Supervisor:
                 "Telemetry up, publishing to %s (pid %d).", self._config.mqtt_host, process.pid
             )
 
-    def _command_for(self, proxy: _Proxy) -> list[str]:
+    def _command_for(self, proxy: _Proxy) -> list[str]:  # noqa: PLR0912 - one branch per option
         """The command line this process is (re)started with."""
         if proxy.camera is None:
             return self._telemetry_command()
@@ -452,7 +516,38 @@ class Supervisor:
                 # line like every other credential; the proxy logs that its command-port
                 # login uses the verification code.
                 command += ["--verification-code-in-use"]
+
+        if self._config.reboot_token:
+            # The path only, never the value: the secret stays out of the process
+            # table, the same rule as the token and the media keys. Written on every
+            # start, so an option change needs no separate restart to take effect.
+            self._write_reboot_token()
+            command += ["--reboot-token-file", str(self._reboot_token)]
+        else:
+            # Clearing the option must also clear what it wrote: a reboot credential
+            # on disk that nothing uses is a credential waiting to be read, and the
+            # proxy refuses the endpoint when no file is passed.
+            self._reboot_token.unlink(missing_ok=True)
         return command
+
+    def _write_reboot_token(self) -> None:
+        """Put the reboot shared secret where the proxy reads it, owner-only.
+
+        Not fatal when the write fails: the proxy starts without the file and
+        refuses POST /reboot with a log line naming the option, which is the
+        honest state -- an endpoint that accepts reboots with no secret configured
+        is the failure this file exists to prevent.
+        """
+        try:
+            write_owner_only(
+                self._reboot_token, json.dumps({"token": self._config.reboot_token})
+            )
+        except OSError as err:
+            _LOGGER.error(
+                "Could not write the reboot token file (%s); POST /reboot will refuse "
+                "every request until the storage is fixed.",
+                err,
+            )
 
     def _telemetry_command(self) -> list[str]:
         """The telemetry process: one per add-on, serving every configured camera."""
@@ -480,6 +575,8 @@ class Supervisor:
         for camera in self._config.cameras:
             command += ["--serial", camera.serial]
         command += ["--published-serials-file", str(self._published_serials)]
+        if self._config.mqtt_tls:
+            command.append("--mqtt-tls")
         # Empty credentials are the common case on a broker with no ACLs; the flag
         # appears only when there is something to authenticate with.
         if self._config.mqtt_username or self._config.mqtt_password:
@@ -545,8 +642,12 @@ class Supervisor:
                 process.kill()
                 # Reap it, or the killed child stays a zombie for as long as this
                 # process lives -- which, on a failed shutdown, may be a while.
-                with contextlib.suppress(subprocess.TimeoutExpired):
+                try:
                     process.wait(timeout=SHUTDOWN_KILL_GRACE)
+                except subprocess.TimeoutExpired:
+                    # A killed process cannot refuse; say so rather than
+                    # swallowing an unreaped child silently.
+                    _LOGGER.warning("%s: even SIGKILL did not reap it in time.", proxy.label)
 
         _LOGGER.info("All proxies stopped.")
 

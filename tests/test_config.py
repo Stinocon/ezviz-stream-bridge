@@ -462,3 +462,92 @@ def test_a_camera_lan_preference_defaults_to_off() -> None:
             _options(cameras=[{"serial": "BB1234567", "prefer_lan": value}])
         )
         assert config.cameras[0].prefer_lan is False, value
+
+
+def test_no_credential_field_appears_in_a_repr() -> None:
+    """Every credential the config carries stays out of every repr.
+
+    The password was protected first; the media-key code, the MFA code, the
+    broker credentials, the reboot token and the camera's verification code (the
+    media decryption key) are the same class of secret, and a repr is one debug
+    log line away from the paste-me log.
+    """
+    config = BridgeConfig.from_options(
+        _options(
+            password="hunter2",  # noqa: S106 - a fixture value
+            media_key_code="112233",
+            mfa_code="445566",
+            mqtt_username="broker-user",
+            mqtt_password="broker-secret",  # noqa: S106 - a fixture value
+            reboot_token="reboot-secret",  # noqa: S106 - a fixture value
+            cameras=[{"serial": "BB1234567", "verification_code": "ABCDEF"}],
+        )
+    )
+    for secret in (
+        "hunter2",
+        "112233",
+        "445566",
+        "broker-user",
+        "broker-secret",
+        "reboot-secret",
+        "ABCDEF",
+    ):
+        assert secret not in repr(config)
+        assert secret not in repr(config.cameras[0])
+
+
+def test_mqtt_tls_is_off_by_default_and_read_when_set() -> None:
+    assert BridgeConfig.from_options(_options()).mqtt_tls is False
+    assert BridgeConfig.from_options(_options(mqtt_tls=True)).mqtt_tls is True
+    assert BridgeConfig.from_options(_options(mqtt_tls="false")).mqtt_tls is False
+
+
+def test_the_reboot_token_is_read_stripped_and_empty_by_default() -> None:
+    assert BridgeConfig.from_options(_options()).reboot_token == ""
+    config = BridgeConfig.from_options(_options(reboot_token="  s3cret  "))  # noqa: S106 - a fixture value
+    assert config.reboot_token == "s3cret"  # noqa: S105 - a fixture value
+
+
+def test_a_broker_password_without_a_username_is_rejected() -> None:
+    """The telemetry only authenticates when a username is present, so the pair
+    must arrive together -- otherwise the broker refuses a login whose
+    credentials look correct."""
+    with pytest.raises(ConfigError, match="mqtt_username"):
+        BridgeConfig.from_options(_options(mqtt_password="broker-secret"))  # noqa: S106 - a fixture value
+
+
+@pytest.mark.parametrize("port", [True, False, 1883.9])
+def test_a_port_that_is_not_a_whole_number_is_rejected(port: object) -> None:
+    """int(True) == 1 and int(1883.9) == 1883: both are typos, not ports."""
+    with pytest.raises(ConfigError, match="mqtt_port"):
+        BridgeConfig.from_options(_options(mqtt_port=port))
+
+
+def test_a_remote_broker_with_credentials_and_no_tls_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING)
+    BridgeConfig.from_options(
+        _options(mqtt_host="192.168.1.10", mqtt_username="u", mqtt_password="p")  # noqa: S106 - a fixture value
+    )
+    assert any("cleartext" in record.getMessage() for record in caplog.records)
+
+
+def test_a_loopback_broker_with_credentials_and_no_tls_stays_quiet(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING)
+    BridgeConfig.from_options(
+        _options(mqtt_host="localhost", mqtt_username="u", mqtt_password="p")  # noqa: S106 - a fixture value
+    )
+    assert not any("cleartext" in record.getMessage() for record in caplog.records)
+
+
+def test_a_remote_broker_with_tls_stays_quiet(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING)
+    BridgeConfig.from_options(
+        _options(
+            mqtt_host="192.168.1.10", mqtt_username="u", mqtt_password="p", mqtt_tls=True  # noqa: S106 - a fixture value
+        )
+    )
+    assert not any("cleartext" in record.getMessage() for record in caplog.records)

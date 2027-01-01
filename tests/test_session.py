@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import contextlib
 import io
+import itertools
 import logging
 import os
 import socket
+import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -48,8 +50,12 @@ def _clear_parameter_sets() -> None:
 
     Every test therefore starts from an empty cache: the cache is what a second session of
     the same camera reads, and a test would otherwise depend on whichever test ran before
-    it and warmed it.
+    it and warmed it. The packet counter is reset here for the same reason -- a packet's
+    sequence number must depend on its own test's traffic, not on the tests that ran
+    before it.
     """
+    global _next_sequence  # noqa: PLW0603 - per-test state, and this fixture is its reset
+    _next_sequence = itertools.count(0xB3A3)
     parameter_cache.clear()
     yield
     parameter_cache.clear()
@@ -96,14 +102,25 @@ HEVC_SPS = bytes.fromhex(
 )
 HEVC_PPS = bytes.fromhex("4401c172b46240")
 
-# The H.264 SPS of the reported session, and the payload that names the codec.
-SPS_PAYLOAD = b"\x67\x4d\x00\x32\x8d\x8d\x40\x14"
+# The CPD5 doorphone's own H.264 parameter sets (the same bytes tests/test_h264.py
+# carries as positives): real sets, because the inspector and the streamhead now
+# validate H.264 sets structurally (h264.sps_problem/pps_problem) and an 8-byte
+# shape that ends before its fields do is correctly no longer a parameter set.
+SPS_PAYLOAD = b"\x67\x42\x00\x1e\x95\xa8\xc0\x4b\x20"
+
+
+# The camera numbers its packets, and the fixtures have to as well: the depacketizer
+# enforces RTP continuity, and every packet claiming the same sequence number would read
+# as one long conflict. The counter advances one packet at a time and wraps at the
+# field's sixteen bits, exactly as RFC 3550 says a sender's does; the autouse fixture
+# above resets it, and a test that needs a specific number still passes one.
+_next_sequence = itertools.count(0xB3A3)
 
 
 def rtp_packet(  # noqa: PLR0913 - one per header field the tests vary, all keyword-only
     payload: bytes,
     *,
-    sequence: int = 0xB3A3,
+    sequence: int | None = None,
     timestamp: int = 0xFB3D75B8,
     payload_type: int = 112,
     csrc_count: int = 0,
@@ -118,6 +135,8 @@ def rtp_packet(  # noqa: PLR0913 - one per header field the tests vary, all keyw
     it forward four bytes per source, and `padding` appends its own count, which a demux has
     to read from the last byte of the packet rather than from its header.
     """
+    if sequence is None:
+        sequence = next(_next_sequence) & 0xFFFF
     first = 0x80
     if extension is not None:
         first |= 0x10
@@ -538,6 +557,90 @@ def test_session_ends_even_if_ffmpeg_ignores_the_terminate(
         assert made["stream"].closed
     finally:
         made["stream"].release.set()
+
+
+def test_a_failed_open_aborts_the_session_and_shuts_the_socket(
+    monkeypatch: pytest.MonkeyPatch, fake_ffmpeg
+) -> None:
+    """SESS-02: `open_cloud_stream` was called outside the try/finally, so a library
+    raise after the socket factory stored a live socket leaked it -- nothing else
+    closes the stored reference, and `run()`'s teardown never runs without a stream.
+    The session aborts on the way out, which is the one path that reaches the socket,
+    and the failure still reaches the caller."""
+    near, far = socket.socketpair()
+
+    def fake_create_connection(address: Any, timeout: Any = None) -> socket.socket:
+        return near
+
+    def failing_open_cloud_stream(
+        client: Any, serial: str, *, timeout: Any, socket_factory: Any
+    ) -> Any:
+        sock = socket_factory(("vtm.invalid", 8666), timeout)
+        assert sock is near, "the factory must have stored the live socket first"
+        raise PyEzvizError("the VTM handshake was refused")
+
+    monkeypatch.setattr(session_module.socket, "create_connection", fake_create_connection)
+    monkeypatch.setattr(session_module, "open_cloud_stream", failing_open_cloud_stream)
+    session = CloudSession(
+        object(), "BB1234567", ffmpeg_path=fake_ffmpeg, first_video_timeout=0
+    )
+
+    with pytest.raises(PyEzvizError):
+        session.run(Sink())
+
+    assert session.abort_reason == "open failed"
+    # The stored socket was shut down: its peer sees EOF, not a connection the session
+    # holds open for as long as it exists.
+    far.settimeout(SETTLE)
+    assert far.recv(1) == b"", "the socket the factory stored was never released"
+    far.close()
+    near.close()
+
+
+def test_reaping_gives_up_on_an_ffmpeg_that_survives_the_kill(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    """SESS-03: the wait after `kill()` used to be unbounded, and a process the kernel
+    cannot reap -- D state, a hung filesystem -- ignores SIGKILL the way it ignored
+    SIGTERM. The teardown polls against a deadline and then says so, instead of holding
+    the session's thread for as long as the kernel keeps the process."""
+
+    class UnreapableFfmpeg:
+        """A remux no signal and no wait can collect: `poll` never reports an exit."""
+
+        def __init__(self) -> None:
+            self.killed = False
+            self.stdin = None
+            self.stdout = None
+
+        def poll(self) -> int | None:
+            return None
+
+        def terminate(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            self.killed = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            raise subprocess.TimeoutExpired("ffmpeg", timeout)
+
+    monkeypatch.setattr(session_module, "_FFMPEG_KILL_WAIT", 0.1)
+    monkeypatch.setattr(session_module, "_FFMPEG_KILL_POLL", 0.01)
+    caplog.set_level(logging.WARNING)
+    ffmpeg = UnreapableFfmpeg()
+    session = CloudSession(object(), "KK1234567", ffmpeg_path="unused", first_video_timeout=0)
+
+    started = time.monotonic()
+    session._reap_ffmpeg(ffmpeg)  # noqa: SLF001 - the teardown is the subject
+    elapsed = time.monotonic() - started
+
+    assert ffmpeg.killed, "the kill is still sent; only the wait for it is bounded"
+    assert elapsed < TEARDOWN_LIMIT, "a D-state process must not hold the teardown forever"
+    assert any(
+        "did not exit even after SIGKILL" in record.getMessage()
+        for record in caplog.records
+    ), "giving up has to be visible, not silent"
 
 
 def test_a_failing_remux_is_reported(vtm, tmp_path: Path) -> None:
@@ -3130,6 +3233,74 @@ def test_a_fallback_payload_type_never_names_the_audio(fake_ffmpeg) -> None:
     assert found[1] != 104, "the audio payload type must never be the video's"
 
 
+def test_an_h264_decrypt_trial_caches_a_complete_prelude(fake_ffmpeg) -> None:
+    """RTP-05: the H.264 candidate never collected PPS units -- only an SPS passes
+    `_detect_parameter_set`, which takes SPSs alone because 0x48 is also an HEVC filler
+    unit -- so the prelude the trial built held kind 7 and never kind 8, the
+    completeness check refused it, and the cache write never happened: a later join
+    of an encrypted H.264 camera opened on nothing. A successful trial now caches the
+    SPS and the PPS beside it, both already decrypted."""
+    sps = _encrypted_h264_sps()
+    pps = b"\x68\xee\x31\x12"
+    session = CloudSession(
+        object(),
+        "HH1234567",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+        media_key=MEDIA_KEY,
+    )
+
+    found = session._decrypt_rtp_prefix(  # noqa: SLF001 - the trial is the subject
+        (rtp_packet(sps, payload_type=96), rtp_packet(pps, payload_type=96))
+    )
+
+    assert found == (H264, 96)
+    assert session._rtp_decryptor is not None, "the trial engages the stream's decryption"  # noqa: SLF001
+    cached = parameter_cache.cached("HH1234567")
+    assert cached is not None, "a successful H.264 trial must populate the cache"
+    codec, payload_type, prelude = cached
+    assert (codec, payload_type) == (H264, 96)
+    assert H264_SPS_LONG in prelude, "the SPS is cached decrypted, not as ciphertext"
+    assert pps in prelude, "the PPS is cached beside it, or a join cannot open on it"
+
+
+def test_prelude_completeness_requires_every_set_a_decoder_opens_on() -> None:
+    """H.264 opens on SPS+PPS and HEVC on VPS+SPS+PPS, judged from the units' own
+    headers -- a prelude missing any of them makes FFmpeg refuse the join until the
+    camera's next keyframe, and slices never complete one, whatever else they carry."""
+    assert session_module._prelude_is_complete(
+        START_CODE + SPS_PAYLOAD + START_CODE + H264_PPS, H264
+    )
+    assert not session_module._prelude_is_complete(START_CODE + SPS_PAYLOAD, H264)
+    assert not session_module._prelude_is_complete(START_CODE + H264_PPS, H264)
+
+    hevc_sets = START_CODE + HEVC_VPS + START_CODE + HEVC_SPS + START_CODE + HEVC_PPS
+    assert session_module._prelude_is_complete(hevc_sets, HEVC)
+    assert not session_module._prelude_is_complete(
+        START_CODE + HEVC_VPS + START_CODE + HEVC_SPS, HEVC
+    )
+    assert not session_module._prelude_is_complete(
+        START_CODE + b"\x02\x01\x80" + b"\x55" * 8, HEVC
+    ), "a slice is not a set, and one alone cannot open a stream"
+    assert not session_module._prelude_is_complete(b"", H264)
+
+
+def test_prelude_completeness_scans_a_hundred_thousand_units_once() -> None:
+    """M-7's other half: this scan had the same re-slicing shape as `parameter_sets`,
+    and a prelude is the one Annex-B buffer the session builds without a packet-count
+    bound on its way in. A hundred thousand units in front of the sets has to be read
+    in seconds -- the re-slicing scan copied the remaining bytes once per unit."""
+    started = time.monotonic()
+    filler = b"".join(START_CODE + b"\x41\x9a\x00" + bytes(24) for _ in range(100_000))
+    prelude = START_CODE + SPS_PAYLOAD + START_CODE + H264_PPS + filler
+
+    complete = session_module._prelude_is_complete(prelude, H264)
+
+    elapsed = time.monotonic() - started
+    assert complete, "the sets are there, however much slice traffic sits in front of them"
+    assert elapsed < 10.0, f"the scan took {elapsed:.1f}s over 100k units"
+
+
 def test_a_partial_parameter_set_is_not_cached(vtm, fake_ffmpeg) -> None:
     """The prefix can cut a parameter set mid-fragment; a partial prelude must not be cached.
 
@@ -3541,3 +3712,70 @@ def test_an_rtp_stream_with_no_sets_fails_instead_of_hanging_on_mpeg(
     assert not sink.data
     assert not any("leaving it to FFmpeg's `mpeg` demuxer" in r.message for r in caplog.records)
 
+
+
+def test_an_rtp_h264_stream_whose_sets_do_not_read_is_named_and_never_cached(
+    vtm, fake_ffmpeg, caplog
+) -> None:
+    """The H.264 twin of the HEVC issue-#2 test (F16): the clear header names the
+    codec, the body is ciphertext, so the session must say so once and cache
+    nothing -- where the header-only check used to false-pass ~6% of the time."""
+    caplog.set_level(logging.INFO)
+    scrambled = SPS_PAYLOAD[:2] + bytes(
+        (index * 151 + 89) & 0xFF for index in range(len(SPS_PAYLOAD) - 2)
+    )
+    vtm(
+        [
+            video(rtp_packet(scrambled, payload_type=96)),
+            video(rtp_packet(b"\x65\x88\x84\x27", payload_type=96)),
+        ],
+        silent_after=False,
+    )
+    session = CloudSession(object(), "HH1234567", ffmpeg_path=fake_ffmpeg, first_video_timeout=0)
+    thread, errors = run_in_thread(session, Sink())
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert not thread.is_alive()
+    assert errors == []
+    assert parameter_cache.cached("HH1234567") is None
+    warnings = [r.getMessage() for r in caplog.records if "do not read" in r.getMessage()]
+    assert len(warnings) == 1, warnings
+    assert "Video Encryption" in warnings[0]
+
+
+def test_a_failed_key_trial_on_a_named_codec_still_serves_the_stream(
+    vtm, fake_ffmpeg, caplog
+) -> None:
+    """F1: a structural refusal of a clear-but-unusual set must not escalate into
+    'the key is wrong' plus a plan that serves nothing. With a media key configured
+    and a set that names the codec but does not read, the session serves the stream
+    as named -- FFmpeg's own probe is what refuses garbage, not a sticky refusal."""
+    caplog.set_level(logging.INFO)
+    # Header names H.264 (type 7, profile 0x42); the body ends before its fields
+    # do, so the structural reader refuses it while the clear reading names it.
+    unusual = b"\x67\x42\x00\x1e"
+    vtm(
+        [
+            video(rtp_packet(unusual, payload_type=96)),
+            video(rtp_packet(b"\x65\x88\x84\x27", payload_type=96)),
+        ],
+        silent_after=False,
+    )
+    session = CloudSession(
+        object(),
+        "HH1234567",
+        ffmpeg_path=fake_ffmpeg,
+        first_video_timeout=0,
+        media_key="ABCDEF",
+    )
+    sink = Sink()
+    thread, errors = run_in_thread(session, sink)
+    thread.join(timeout=TEARDOWN_LIMIT)
+
+    assert not thread.is_alive()
+    assert errors == []
+    assert parameter_cache.cached("HH1234567") is None
+    assert not session._rtp_key_refused  # noqa: SLF001 - the sticky refusal under test
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("Serving the stream as named" in line for line in messages)
+    assert not any("the key is wrong, or the stream is" in line for line in messages)

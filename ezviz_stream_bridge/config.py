@@ -32,6 +32,10 @@ LAST_TCP_PORT = 65535
 
 DEFAULT_REGION = "apiieu.ezvizlife.com"
 
+# Hosts whose traffic never leaves the machine: the cleartext-MQTT warning below
+# stays silent for them, because the wire is the host's own loopback.
+_LOOPBACK_HOSTS = frozenset({"localhost", "localhost.localdomain", "::1"})
+
 # The telemetry timing defaults, named once and shared by the dataclass, the
 # option parser and the telemetry CLI: a bare 300.0 or 60.0 in each of the three
 # is three copies that drift apart on the first edit.
@@ -77,6 +81,37 @@ def valid_discovery_prefix(value: Any) -> str:
     return prefix
 
 
+def valid_serial(value: Any) -> str:
+    """One camera serial, normalized and validated, or a ConfigError.
+
+    Shared by the configuration and every other door a serial enters through -- the
+    telemetry's published-serials file and its `--serial` argument -- so the doors
+    cannot disagree about what a serial is. Uppercased ASCII letters and digits plus
+    the doorbell kit's hyphen, with at least one digit: that keeps the six-letter
+    verification code out of the field, and keeps the MQTT topic metacharacters
+    (`/`, `+`, `#`, spaces) out of every topic built from a serial.
+    """
+    serial = str(value or "").strip().upper()
+    if not serial:
+        raise ConfigError("the serial is empty.")
+    # isalnum() alone would accept the non-ASCII look-alikes Python counts as letters.
+    if not serial.isascii() or not all(
+        character.isalnum() or character == "-" for character in serial
+    ):
+        raise ConfigError(
+            f"{serial!r} does not look like a serial: expected letters and digits "
+            "(a doorbell kit's serial keeps its hyphen). The serial is on the "
+            "device label, not the 6-letter verification code."
+        )
+    if not any(character.isdigit() for character in serial):
+        raise ConfigError(
+            f"{serial!r} does not look like a serial: a serial carries digits, and "
+            "the 6-letter verification code does not. The serial is on the device "
+            "label, not the verification code."
+        )
+    return serial
+
+
 class CameraConfigError(ConfigError):
     """A configuration problem that is about which cameras are listed.
 
@@ -98,7 +133,9 @@ class CameraConfig:
     # camera with Video Encryption on. The camera encrypts with this code padded to
     # 16 bytes, while the cloud's copy of the key can be stale -- so when this is
     # set it is used as the media key and the cloud is never asked for one.
-    verification_code: str = ""
+    # repr=False: it is the media decryption key, the same class of secret as the
+    # account password, and a repr is one debug log line away from a paste-me log.
+    verification_code: str = field(default="", repr=False)
     # Serve this camera from its own LAN stream first, when the camera is on the
     # same network as the bridge. The camera's SDK stream opens with a keyframe,
     # which a cloud join of a camera that never repeats its parameter sets in-band
@@ -136,11 +173,12 @@ class BridgeConfig:
     decrypt_encrypted_video: bool | None = None
     # The verification code from EZVIZ's email, when the cloud asks for one before
     # releasing a media key. Left empty normally; the log says when it is needed.
-    media_key_code: str = ""
+    # repr=False: authentication material, same rule as the password above.
+    media_key_code: str = field(default="", repr=False)
     # The verification code from EZVIZ's email, when the account is protected by
     # two-factor authentication and a fresh login is needed. Left empty normally --
     # and cleared after use, so an old code is never tried by a later login.
-    mfa_code: str = ""
+    mfa_code: str = field(default="", repr=False)
     # Seconds the bridge reads ahead for the camera's audio before it starts FFmpeg. None means
     # the option was not set at all, and the proxy's own default applies: the add-on always
     # writes it because `config.yaml` declares it, but a hand-written options.json need not.
@@ -151,8 +189,13 @@ class BridgeConfig:
     # (`core-mosquitto`) or any broker the Home Assistant host can reach.
     mqtt_host: str = ""
     mqtt_port: int = 1883
-    mqtt_username: str = ""
+    mqtt_username: str = field(default="", repr=False)
     mqtt_password: str = field(default="", repr=False)
+    # TLS toward the broker. Off by default: the documented deployment is the
+    # Mosquitto add-on on the same host, where the wire never leaves the machine.
+    # Turn it on for any broker reached over the network -- without it the broker
+    # credentials and every camera state travel in cleartext.
+    mqtt_tls: bool = False
     mqtt_discovery_prefix: str = "homeassistant"
     # Seconds between two status polls of every camera. The poll carries the
     # motion too -- `Motion_Trigger` in the status is only true for the sixty
@@ -172,6 +215,13 @@ class BridgeConfig:
     first_video_timeout: float | None = None
     timeout_cooldown: float | None = None
     max_stream_duration: float | None = None
+    # The shared secret the proxy requires on POST /reboot, compared in constant time
+    # against the X-Reboot-Token header. Empty means the endpoint refuses every request
+    # (403) and says so in the log: the port is unauthenticated by design for the
+    # stream, but a reboot is a state-changing action on a physical device, and a
+    # browser on the LAN can drive it by simply visiting a web page. repr=False: it
+    # is a credential, and it travels to the proxy as an owner-only file, never argv.
+    reboot_token: str = field(default="", repr=False)
 
     @classmethod
     def from_options(cls, options: dict[str, Any]) -> BridgeConfig:
@@ -224,6 +274,33 @@ class BridgeConfig:
             _LOGGER.warning("Unknown log_level %r: using 'info'.", log_level)
             log_level = "info"
 
+        mqtt_host = str(options.get("mqtt_host") or "").strip()
+        mqtt_username = str(options.get("mqtt_username") or "").strip()
+        mqtt_password = str(options.get("mqtt_password") or "")
+        mqtt_tls = cls._as_bool(options.get("mqtt_tls"))
+        if mqtt_password and not mqtt_username:
+            # The telemetry only authenticates when a username is present, so a
+            # password alone would be written to disk, never used, and the broker
+            # would refuse the connection with a message that points at credentials
+            # that look correct. Refuse the combination here instead.
+            raise ConfigError(
+                "mqtt_password is set but mqtt_username is empty: the broker login "
+                "needs both. Set the username too, or clear the password."
+            )
+        if (
+            mqtt_host
+            and (mqtt_username or mqtt_password)
+            and not mqtt_tls
+            and mqtt_host.lower() not in _LOOPBACK_HOSTS
+            and not mqtt_host.startswith("127.")
+        ):
+            _LOGGER.warning(
+                "mqtt_host %r is not a loopback address and mqtt_tls is off: the "
+                "broker credentials and every camera state will travel in "
+                "cleartext. Set mqtt_tls, or use a broker on this host.",
+                mqtt_host,
+            )
+
         return cls(
             username=username,
             password=password,
@@ -244,10 +321,11 @@ class BridgeConfig:
             max_stream_duration=cls._as_seconds(
                 options.get("max_stream_duration"), "max_stream_duration"
             ),
-            mqtt_host=str(options.get("mqtt_host") or "").strip(),
+            mqtt_host=mqtt_host,
             mqtt_port=cls._as_port(options.get("mqtt_port"), "mqtt_port"),
-            mqtt_username=str(options.get("mqtt_username") or "").strip(),
-            mqtt_password=str(options.get("mqtt_password") or ""),
+            mqtt_username=mqtt_username,
+            mqtt_password=mqtt_password,
+            mqtt_tls=mqtt_tls,
             mqtt_discovery_prefix=cls._discovery_prefix(options.get("mqtt_discovery_prefix")),
             telemetry_poll_interval=cls._as_positive_seconds(
                 options.get("telemetry_poll_interval"), "telemetry_poll_interval"
@@ -255,6 +333,7 @@ class BridgeConfig:
             motion_off_delay=cls._as_positive_seconds(
                 options.get("motion_off_delay"), "motion_off_delay"
             ),
+            reboot_token=str(options.get("reboot_token") or "").strip(),
         )
 
     @staticmethod
@@ -313,10 +392,18 @@ class BridgeConfig:
         """
         if value is None or (isinstance(value, str) and not value.strip()):
             return 1883
+        if isinstance(value, bool):
+            # int(True) == 1: a JSON true would silently become port 1.
+            raise ConfigError(f"{option} is not a port number: {value!r}")
         try:
             port = int(value)
         except (TypeError, ValueError) as err:
             raise ConfigError(f"{option} is not a port number: {value!r}") from err
+        if isinstance(value, float) and not value.is_integer():
+            # int(1883.9) == 1883: a truncating float is a typo, not a port.
+            raise ConfigError(f"{option} is not a whole port number: {value!r}")
+        if isinstance(value, str) and not value.strip().lstrip("+-").isdigit():
+            raise ConfigError(f"{option} is not a port number: {value!r}")
         if not 1 <= port <= LAST_TCP_PORT:
             raise ConfigError(f"{option} is outside 1-{LAST_TCP_PORT}: {port}")
         return port
@@ -351,31 +438,14 @@ class BridgeConfig:
         if not isinstance(entry, dict):
             raise CameraConfigError(f"camera #{index + 1} is not a mapping: {entry!r}")
 
-        serial = str(entry.get("serial") or "").strip().upper()
-        if not serial:
-            raise CameraConfigError(f"camera #{index + 1} has no serial.")
-
-        # Serials are uppercase ASCII letters and digits -- isalnum() alone
-        # would accept the non-ASCII look-alikes Python counts as letters. A
-        # doorbell kit pairs its chime and camera under one hyphenated serial,
-        # and the account API returns it in exactly that shape, so the hyphen
-        # is allowed; requiring a digit is what keeps the six-letter
-        # verification code -- all letters -- out of the field, which would
-        # otherwise surface as an opaque cloud error per camera.
-        if not serial.isascii() or not all(
-            character.isalnum() or character == "-" for character in serial
-        ):
-            raise CameraConfigError(
-                f"{serial!r} does not look like a serial: expected letters and digits "
-                "(a doorbell kit's serial keeps its hyphen). The serial is on the "
-                "device label, not the 6-letter verification code."
-            )
-        if not any(character.isdigit() for character in serial):
-            raise CameraConfigError(
-                f"{serial!r} does not look like a serial: a serial carries digits, and "
-                "the 6-letter verification code does not. The serial is on the device "
-                "label, not the verification code."
-            )
+        # The one rule for what a serial is lives in valid_serial, shared with every
+        # other door a serial enters through (the telemetry's file and CLI). The
+        # camera-list hint only runs for camera problems, so the ConfigError is
+        # re-typed here with the entry's position attached.
+        try:
+            serial = valid_serial(entry.get("serial"))
+        except ConfigError as err:
+            raise CameraConfigError(f"camera #{index + 1}: {err}") from err
 
         # None is how the Home Assistant UI writes an optional field left empty,
         # and the default-by-position is what an absent port means.

@@ -200,6 +200,25 @@ def _login_action_required(err: EzvizLoginError) -> UserActionRequiredError | No
     )
 
 
+def valid_mfa_code(code: str) -> str:
+    """The MFA code as it may be sent to the cloud, or an MfaRequiredError.
+
+    Shared by the token store and the camera-listing hint in `__main__`, so the two
+    login doors cannot disagree about what a code is. The code travels as the string
+    it is -- the cloud's codes keep their leading zeros, which an int() would
+    silently strip. The wrong value itself is never repeated back: it is
+    authentication material, and the log is the one place users are asked to paste.
+    """
+    code = code.strip()
+    if code and not (code.isascii() and code.isdigit()):
+        raise MfaRequiredError(
+            "mfa_code is not the number from EZVIZ's email: put the code the "
+            "account emailed you in the add-on's mfa_code option, or clear the "
+            "option if this account does not use two-factor."
+        )
+    return code
+
+
 # Only these mean "this session is no longer valid". Every other HTTP status is the
 # cloud having a bad moment, and must not be mistaken for one.
 _UNAUTHENTICATED_STATUS = frozenset({401, 403})
@@ -451,15 +470,7 @@ class TokenStore:
         # A configured code goes straight into the login. Trying a plain login first
         # and only then the code would make the cloud email a fresh code -- and a
         # fresh code can retire the one the user is holding.
-        code = self._mfa_code.strip()
-        if code and not (code.isascii() and code.isdigit()):
-            # The wrong value itself is not repeated back: it is authentication
-            # material, and the log is the one place users are asked to paste.
-            raise MfaRequiredError(
-                "mfa_code is not the number from EZVIZ's email: put the code the "
-                "account emailed you in the add-on's mfa_code option, or clear the "
-                "option if this account does not use two-factor."
-            )
+        code = valid_mfa_code(self._mfa_code)
         # The code travels as the string it is: the cloud's codes keep their
         # leading zeros, and an int() here would silently refuse a tenth of them.
         sms_code: str | None = code or None

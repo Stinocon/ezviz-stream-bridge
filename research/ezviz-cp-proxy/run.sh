@@ -33,6 +33,7 @@ if bashio::config.true 'log_payload'; then
 fi
 if bashio::config.true 'pcap'; then
   ARGS+=(--pcap)
+  bashio::log.warning "Pcap logging is ON — transcripts may contain device secrets"
 fi
 
 bashio::log.info "Output under ${OUTDIR}"

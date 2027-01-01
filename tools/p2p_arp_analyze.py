@@ -53,6 +53,10 @@ def read_pcap(path: str) -> list[tuple[float, bytes]]:
     while offset + 16 <= len(blob):
         ts_sec, ts_frac, caplen, _ = struct.unpack_from(endian + "IIII", blob, offset)
         offset += 16
+        if offset + caplen > len(blob):
+            # A record header claiming more bytes than the file holds would
+            # otherwise yield a silently truncated frame.
+            raise SystemExit(f"truncated record at offset {offset} (caplen {caplen})")
         ts = ts_sec + ts_frac / (1_000_000_000 if nano else 1_000_000)
         frames.append((ts, blob[offset : offset + caplen]))
         offset += caplen

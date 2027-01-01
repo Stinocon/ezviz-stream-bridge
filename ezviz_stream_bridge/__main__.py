@@ -20,7 +20,13 @@ from .config import (
 from .devices import list_account_cameras
 from .log import configure_logging
 from .supervisor import Supervisor
-from .token import TokenStore, read_token_file, stored_feature_code
+from .token import (
+    MfaRequiredError,
+    TokenStore,
+    read_token_file,
+    stored_feature_code,
+    valid_mfa_code,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -146,9 +152,14 @@ def _client_for_listing(options: dict[str, Any], token_file: Path) -> EzvizClien
     client = EzvizClient(username, password, region)
     # A configured code goes straight into the login, for the same reason as in the
     # token store: a plain login first would make the cloud email a fresh code. The
-    # string travels as the string it is -- the cloud's codes keep their leading
-    # zeros, which an int() here would silently strip.
-    code = str(options.get("mfa_code") or "").strip()
+    # shape rule is the token store's own (valid_mfa_code), so the two login doors
+    # cannot disagree; a malformed code skips the hint rather than spending a plain
+    # login that would email the owner a fresh code.
+    try:
+        code = valid_mfa_code(str(options.get("mfa_code") or ""))
+    except MfaRequiredError as err:
+        _LOGGER.debug("The configured mfa_code cannot be used for the listing login: %s", err)
+        return None
     if code:
         client.login(sms_code=code)
     else:

@@ -10,6 +10,8 @@ because the log does not contain them.
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from ezviz_stream_bridge import rtp as rtp_module
@@ -23,6 +25,7 @@ from ezviz_stream_bridge.rtp import (
     carries_aac_hbr,
     describe_config,
     detect_codec,
+    parameter_sets,
     parse_au_section,
     set_channels,
     stream_channels,
@@ -73,14 +76,28 @@ H264_IDR_START = bytes.fromhex(
 IDR_START_BODY = H264_IDR_START[14:]
 
 
-def rtp_packet(payload: bytes, *, payload_type: int = 96, padding: int = 0) -> bytes:
-    """An RTP packet in the shape this camera sends: 12-byte header, then the media."""
+def rtp_packet(  # noqa: PLR0913 - one per header field the tests vary, all keyword-only
+    payload: bytes,
+    *,
+    payload_type: int = 96,
+    padding: int = 0,
+    sequence: int = 0x3205,
+    timestamp: int = 0x7C748064,
+    ssrc: int = 0x55667788,
+) -> bytes:
+    """An RTP packet in the shape this camera sends: 12-byte header, then the media.
+
+    The sequence, timestamp and SSRC are parameters because the depacketizer enforces RTP
+    continuity: the fixtures number their fragments the way the camera did -- one step per
+    packet, one timestamp per NAL -- where a fixed header would have every packet claim to
+    be a re-use of the same sequence number.
+    """
     first = 0xA0 if padding else 0x80
     body = (
         bytes([first, payload_type])
-        + (0x3205).to_bytes(2, "big")
-        + (0x7C748064).to_bytes(4, "big")
-        + RTP_SENTINEL
+        + sequence.to_bytes(2, "big")
+        + timestamp.to_bytes(4, "big")
+        + ssrc.to_bytes(4, "big")
         + payload
     )
     if padding:
@@ -281,8 +298,8 @@ def test_the_reported_fragment_reassembles_into_its_idr() -> None:
     The NAL header that comes back out is the FU indicator's F and NRI plus that type, which
     is 0x65 -- an IDR."""
     depacketizer = RtpDepacketizer(H264)
-    middle = rtp_packet(b"\x7c\x05" + b"\x11" * 8)
-    end = rtp_packet(b"\x7c\x45" + b"\x22" * 4)
+    middle = rtp_packet(b"\x7c\x05" + b"\x11" * 8, sequence=0x3206)
+    end = rtp_packet(b"\x7c\x45" + b"\x22" * 4, sequence=0x3207)
 
     assert depacketizer.feed(H264_IDR_START) == b"", "a fragment is not a NAL until it ends"
     assert depacketizer.feed(middle) == b""
@@ -307,11 +324,13 @@ def test_a_continuation_without_a_start_is_dropped() -> None:
 
 def test_a_new_start_abandons_the_fragment_in_progress() -> None:
     depacketizer = RtpDepacketizer(H264)
-    assert depacketizer.feed(rtp_packet(b"\x7c\x85\xaa\xbb")) == b""
-    assert depacketizer.feed(rtp_packet(b"\x7c\x85\xcc\xdd")) == b""
+    assert depacketizer.feed(rtp_packet(b"\x7c\x85\xaa\xbb", sequence=1)) == b""
+    assert depacketizer.feed(rtp_packet(b"\x7c\x85\xcc\xdd", sequence=2)) == b""
     assert depacketizer.dropped == 1, "the abandoned NAL was lost, and that is worth counting"
 
-    assert depacketizer.feed(rtp_packet(b"\x7c\x45\xee")) == START_CODE + b"\x65\xcc\xdd\xee"
+    assert depacketizer.feed(rtp_packet(b"\x7c\x45\xee", sequence=3)) == (
+        START_CODE + b"\x65\xcc\xdd\xee"
+    )
 
 
 def test_a_fragment_that_never_ends_is_abandoned(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -325,6 +344,246 @@ def test_a_fragment_that_never_ends_is_abandoned(monkeypatch: pytest.MonkeyPatch
     assert depacketizer.dropped == 1
     # The buffer is gone, so the end of that NAL cannot resurrect it.
     assert depacketizer.feed(rtp_packet(b"\x7c\x45" + b"\x00" * 2)) == b""
+
+
+# -- RTP continuity (RFC 3550 5.1) -------------------------------------------------------
+
+
+def test_a_sequence_gap_discards_the_open_fragment() -> None:
+    """M-6: a continuation that arrives after a gap is not the next piece of the NAL.
+
+    RFC 6184 requires the fragments of a NAL to be consecutive, and the packets this one
+    skipped carried the middle of it: appending the tail anyway is how a NAL with holes in
+    it reaches FFmpeg wearing a valid header. Both losses are counted -- the fragment that
+    cannot be completed, and the tail that arrives with nothing left to join -- and the
+    end that follows finds no third."""
+    depacketizer = RtpDepacketizer(H264)
+
+    assert depacketizer.feed(rtp_packet(b"\x7c\x85" + b"\xaa" * 4, sequence=1)) == b""
+    assert depacketizer.feed(rtp_packet(b"\x7c\x05" + b"\xbb" * 4, sequence=4)) == b""
+    assert depacketizer.dropped == 2, "the holed fragment and its orphaned tail are two losses"
+    assert depacketizer.feed(rtp_packet(b"\x7c\x45" + b"\xcc", sequence=5)) == b""
+    assert depacketizer.dropped == 3
+
+
+def test_a_timestamp_change_discards_the_open_fragment() -> None:
+    """The RTP timestamp is the sampling instant of the NAL being carried, so a different
+    one mid-fragment is a NAL boundary this stream never delivered: the open fragment
+    belongs to the previous NAL and can no longer be completed."""
+    depacketizer = RtpDepacketizer(H264)
+
+    assert depacketizer.feed(
+        rtp_packet(b"\x7c\x85" + b"\xaa" * 4, sequence=1, timestamp=90000)
+    ) == b""
+    assert depacketizer.feed(
+        rtp_packet(b"\x7c\x85" + b"\xbb" * 4, sequence=2, timestamp=90300)
+    ) == b""
+    assert depacketizer.dropped == 1, "the fragment of the previous instant was lost"
+    assert depacketizer.feed(
+        rtp_packet(b"\x7c\x45" + b"\xcc", sequence=3, timestamp=90300)
+    ) == (START_CODE + b"\x65" + b"\xbb" * 4 + b"\xcc"), "the new NAL is left intact"
+
+
+def test_a_continuation_from_another_ssrc_does_not_join_the_fragment() -> None:
+    """Another SSRC is another stream entirely, whatever its continuation claims: the
+    fragments of two sources arriving interleaved would otherwise be spliced into a NAL
+    that never existed."""
+    depacketizer = RtpDepacketizer(H264)
+
+    assert depacketizer.feed(rtp_packet(b"\x7c\x85" + b"\xaa" * 4, sequence=1, ssrc=1)) == b""
+    assert depacketizer.feed(
+        rtp_packet(b"\x7c\x05" + b"\xbb" * 4, sequence=2, ssrc=2)
+    ) == b""
+    assert depacketizer.dropped == 2, (
+        "the open fragment was discarded, and the foreign continuation had nothing to join"
+    )
+    assert depacketizer.feed(rtp_packet(b"\x7c\x45" + b"\xcc", sequence=3, ssrc=1)) == b""
+    assert depacketizer.dropped == 3
+
+
+def test_a_continuation_naming_another_nal_does_not_join_the_fragment() -> None:
+    """RTP-03: the FU header names the NAL its payload belongs to, and a continuation
+    naming a different one is the fragment of another NAL interleaved on the same route --
+    not this one's next piece. H.264 first, where the reconstructed header is one byte."""
+    depacketizer = RtpDepacketizer(H264)
+
+    assert depacketizer.feed(rtp_packet(b"\x7c\x85" + b"\xaa" * 4, sequence=1)) == b""
+    # 0x05: a continuation of nal_unit_type 5. 0x01: of type 1, a different NAL entirely.
+    assert depacketizer.feed(rtp_packet(b"\x7c\x01" + b"\xbb", sequence=2)) == b""
+    assert depacketizer.dropped == 1, "the fragment of the abandoned type is a lost NAL"
+    assert depacketizer.feed(rtp_packet(b"\x7c\x45" + b"\xcc", sequence=3)) == b""
+    assert depacketizer.dropped == 2
+
+
+def test_an_hevc_continuation_whose_header_bytes_differ_does_not_join_the_fragment() -> None:
+    """RTP-03, HEVC side: the continuation's payload header has to match the fragment's
+    reconstructed one -- F and the layer id in the first byte, the rest of the header in
+    the second. pyezvizapi compares the same bytes."""
+    depacketizer = RtpDepacketizer(HEVC)
+
+    assert depacketizer.feed(rtp_packet(b"\x62\x01\x85" + b"\xaa" * 4, sequence=1)) == b""
+    # A continuation of the same NAL type whose temporal id byte differs: another NAL.
+    assert depacketizer.feed(rtp_packet(b"\x62\x02\x45" + b"\xbb", sequence=2)) == b""
+    assert depacketizer.dropped == 1
+    # The continuation of another type (FU header 0x44) is refused for the same reason.
+    assert depacketizer.feed(rtp_packet(b"\x62\x01\x44" + b"\xbb", sequence=3)) == b""
+    assert depacketizer.dropped == 2
+
+
+def test_a_retransmission_is_read_once() -> None:
+    """A packet the relay delivers twice is one NAL, not two: the second copy is ignored
+    rather than emitted again, the way pyezvizapi's continuity reads it."""
+    packet = rtp_packet(b"\x67\x4d\x00\x32")
+    depacketizer = RtpDepacketizer(H264)
+
+    assert depacketizer.feed(packet) == START_CODE + b"\x67\x4d\x00\x32"
+    assert depacketizer.feed(packet) == b""
+    assert depacketizer.dropped == 0, "a retransmission is not a loss"
+
+
+def test_a_reused_sequence_with_different_bytes_is_a_conflict() -> None:
+    """A sequence number re-used for different bytes is a broken stream, not a packet in
+    order: whatever was being reassembled under that number cannot be completed, and the
+    state is not advanced -- the packet is refused, not adopted as the new head."""
+    depacketizer = RtpDepacketizer(H264)
+
+    assert depacketizer.feed(rtp_packet(b"\x7c\x85" + b"\xaa", sequence=7)) == b""
+    assert depacketizer.feed(rtp_packet(b"\x7c\x05" + b"\xbb", sequence=7)) == b""
+    assert depacketizer.dropped == 1, "the fragment under the reused sequence was lost"
+    assert depacketizer.feed(rtp_packet(b"\x7c\x45" + b"\xcc", sequence=8)) == b""
+    assert depacketizer.dropped == 2, "the end closes a fragment that is no longer there"
+
+
+def test_the_routes_are_numbered_separately_under_a_shared_ssrc() -> None:
+    """The CS-C8c's metadata counts its own sequence numbers while sitting on the video's
+    SSRC: the continuity state is keyed by payload type as well, or the video would read
+    as reordered after any metadata burst and the SPS this module exists to catch would be
+    dropped as a late packet."""
+    depacketizer = RtpDepacketizer(H264, payload_type=96)
+
+    assert depacketizer.feed(rtp_packet(b"", payload_type=112, sequence=0x3FB7)) == b""
+    assert depacketizer.feed(rtp_packet(b"", payload_type=112, sequence=0x3FB8)) == b""
+    assert depacketizer.feed(H264_SPS) == START_CODE + H264_SPS[12:]
+    assert depacketizer.feed(H264_PPS) == START_CODE + H264_PPS[12:]
+    assert depacketizer.dropped == 0
+    assert depacketizer.skipped == 0, "the empty packets are not another stream's media"
+
+
+def test_scrambled_fragment_streams_never_reassemble_an_invalid_nal() -> None:
+    """Two thousand scrambled fragment streams, the same shape of guard as the HEVC
+    validator's own false-pass test: the relay payload is untrusted, and every path the
+    scrambler can reach has to end in a dropped counter or a NAL whose reconstructed
+    header is one a fragment is allowed to build -- never a reserved type, and never an
+    exception. A reader that trusted the FU header's type would fail this within a few
+    dozen streams."""
+    seed = 12345
+    invalid = 0
+    for _ in range(2000):
+        codec = H264 if seed & 0x100 else HEVC
+        depacketizer = RtpDepacketizer(codec)
+        for sequence in range(1 + (seed >> 12) % 6):
+            seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+            fu_type = (seed >> 16) & 0x3F
+            flags = (seed >> 8) & 0xC0
+            gap = (seed >> 4) & 0x03
+            if codec == H264:
+                payload = bytes((0x7C, flags | (fu_type & 0x1F))) + bytes((seed >> 16) & 0xFF)
+            else:
+                payload = bytes((0x62, 0x01, flags | fu_type)) + bytes((seed >> 16) & 0xFF)
+            for unit in depacketizer.feed(
+                rtp_packet(payload, sequence=sequence * (1 + gap))
+            ).split(START_CODE):
+                if not unit:
+                    continue
+                nal_type = unit[0] & 0x1F if codec == H264 else (unit[0] >> 1) & 0x3F
+                if codec == H264 and not 0 < nal_type <= 23:
+                    invalid += 1
+                if codec == HEVC and nal_type >= 48:
+                    invalid += 1
+        depacketizer.flush()
+    assert invalid == 0
+
+
+# -- forbidden and out-of-range fragment headers (RTP-03) -------------------------------
+
+
+def test_a_fu_packet_claiming_start_and_end_is_dropped() -> None:
+    """RFC 6184 5.8 and RFC 7798 4.4.3 both forbid a fragment packet with the start and
+    end bits together: it claims to be a whole NAL wearing a fragment header, and the
+    header that would come out of it is invented from bytes that never said what the NAL
+    was. Neither codec's reader may emit one."""
+    h264 = RtpDepacketizer(H264)
+    assert h264.feed(rtp_packet(b"\x7c\xc5" + b"\xaa" * 4)) == b""
+    assert h264.dropped == 1
+
+    hevc = RtpDepacketizer(HEVC)
+    assert hevc.feed(rtp_packet(b"\x62\x01\xc5" + b"\xaa" * 4)) == b""
+    assert hevc.dropped == 1
+
+
+def test_a_fragment_start_naming_a_reserved_nal_type_is_dropped() -> None:
+    """The NAL a fragment reassembles into is named by the FU header's type field, and
+    24-31 in H.264 -- the aggregates, the FU forms and the reserved range -- are packet
+    headers, not NALs. In HEVC the same holds from 48 up. A start claiming one is dropped
+    before it can open a fragment whose header could never be legal."""
+    h264 = RtpDepacketizer(H264)
+    assert h264.feed(rtp_packet(b"\x7c\x9c" + b"\xaa" * 4, sequence=1)) == b"", "type 28"
+    assert h264.feed(rtp_packet(b"\x7c\x98" + b"\xaa" * 4, sequence=2)) == b"", "type 24, STAP-A"
+    assert h264.feed(rtp_packet(b"\x7c\xff" + b"\xaa" * 4, sequence=3)) == b"", "type 31, reserved"
+    assert h264.dropped == 3
+    # The fragment it claimed to start was never opened, so nothing can be completed.
+    assert h264.feed(rtp_packet(b"\x7c\x45" + b"\xcc", sequence=4)) == b""
+    assert h264.dropped == 4
+
+    hevc = RtpDepacketizer(HEVC)
+    assert hevc.feed(rtp_packet(b"\x62\x01\xb0" + b"\xaa" * 4, sequence=1)) == b""
+    assert hevc.feed(rtp_packet(b"\x62\x01\xb1" + b"\xaa" * 4, sequence=2)) == b""
+    assert hevc.dropped == 2, "type 48 is the AP and 49 the FU itself: neither is a NAL"
+
+
+# -- the parameter-set prelude (M-7) ------------------------------------------------------
+
+
+def test_the_prelude_carries_the_sets_and_not_the_slices() -> None:
+    """Only the parameter sets become the prelude: the slices around them are what the
+    join has to be opened ahead of, not opened with."""
+    packets = (
+        H264_SPS,
+        H264_PPS,
+        H264_IDR_START,
+        rtp_packet(b"\x7c\x05" + b"\x11" * 8, sequence=0x3206),
+        rtp_packet(b"\x7c\x45" + b"\x22" * 4, sequence=0x3207),
+    )
+
+    assert parameter_sets(packets, H264, 96) == (
+        START_CODE + H264_SPS[12:] + START_CODE + H264_PPS[12:]
+    )
+
+
+def test_the_prelude_scan_survives_a_hundred_thousand_tiny_nals() -> None:
+    """M-7: the prelude scan used to re-slice the remaining buffer once per unit, which
+    over the 4 MiB the parameter-set wait may buffer is O(units x bytes) of copying a
+    relay controls the shape of. A hundred thousand small units is the shape that used to
+    take minutes; the single-pass scan has to read them in seconds, sequences wrapping at
+    65536 included, and still find the sets at the end."""
+    started = time.monotonic()
+    packets = [
+        rtp_packet(b"\x41\x9a\x00" + bytes(24), sequence=offset & 0xFFFF)
+        for offset in range(100_000)
+    ]
+    packets.append(rtp_packet(H264_SPS[12:], sequence=100_000 & 0xFFFF))
+    packets.append(rtp_packet(H264_PPS[12:], sequence=100_001 & 0xFFFF))
+
+    prelude = parameter_sets(packets, H264, 96)
+
+    assert prelude == START_CODE + H264_SPS[12:] + START_CODE + H264_PPS[12:]
+    elapsed = time.monotonic() - started
+    # Generous on purpose: the bound separates the two algorithms, not two machines --
+    # the re-slicing scan copies ~200 GB where this one reads 4 MiB once.
+    assert elapsed < 10.0, f"the scan took {elapsed:.1f}s over 100k units"
+
+
+
 
 
 # -- aggregation and other packet forms --------------------------------------------------
@@ -363,8 +622,8 @@ def test_a_packet_that_is_not_rtp_is_dropped() -> None:
 def test_an_unsupported_packet_form_is_dropped() -> None:
     """FU-B and the reserved types are counted, not misread as a slice."""
     depacketizer = RtpDepacketizer(H264)
-    assert depacketizer.feed(rtp_packet(b"\x7d\x85\xaa")) == b""  # type 29, FU-B
-    assert depacketizer.feed(rtp_packet(b"\xfe\x00\x00")) == b""  # type 30, reserved
+    assert depacketizer.feed(rtp_packet(b"\x7d\x85\xaa", sequence=1)) == b""  # type 29, FU-B
+    assert depacketizer.feed(rtp_packet(b"\xfe\x00\x00", sequence=2)) == b""  # type 30, reserved
     assert depacketizer.dropped == 2
 
 
@@ -377,8 +636,8 @@ def test_an_hevc_fragment_reassembles_with_its_two_byte_header() -> None:
     rest (RFC 7798 4.4.3)."""
     depacketizer = RtpDepacketizer(HEVC)
 
-    assert depacketizer.feed(rtp_packet(b"\x62\x01\x85" + b"\xaa" * 4)) == b""
-    assert depacketizer.feed(rtp_packet(b"\x62\x01\x45" + b"\xbb")) == (
+    assert depacketizer.feed(rtp_packet(b"\x62\x01\x85" + b"\xaa" * 4, sequence=1)) == b""
+    assert depacketizer.feed(rtp_packet(b"\x62\x01\x45" + b"\xbb", sequence=2)) == (
         START_CODE + b"\x0a\x01" + b"\xaa" * 4 + b"\xbb"
     )
     assert depacketizer.dropped == 0
@@ -477,6 +736,27 @@ def test_an_access_unit_too_large_for_adts_is_not_framable() -> None:
     assert carries_aac_hbr(au_section([bytes(8185)])) is False
 
 
+def test_adts_frame_refuses_an_access_unit_it_cannot_describe() -> None:
+    """RTP-04: the callers gate on the same bound, and this is the function that would
+    otherwise silently write a length field too narrow for its own frame -- the high bits
+    fall off the field and the reader reads a short frame out of a long one. The boundary
+    itself is pinned by the value FFmpeg's own writer accepts."""
+    assert len(adts_frame(bytes(8184))) == 8184 + 7, "the largest describable AU still frames"
+    with pytest.raises(ValueError, match="13-bit frame length"):
+        adts_frame(bytes(8185))
+
+
+def test_adts_frame_refuses_a_config_the_profile_bits_cannot_hold() -> None:
+    """RTP-04: the profile is written as `object type - 1` over two bits, so a config
+    naming object type 0 would underflow the field and one naming SBR (5) would wrap it.
+    The constructor refuses both; this is the same guard one layer down, where a caller
+    that built a frame by hand could not bypass it."""
+    with pytest.raises(ValueError, match="not an ADTS profile"):
+        adts_frame(bytes(16), config=0x0408)  # object type 0: the shift would underflow
+    with pytest.raises(ValueError, match="not an ADTS profile"):
+        adts_frame(bytes(16), config=0x2C08)  # object type 5, SBR
+
+
 def test_the_audio_depacketizer_reframes_a_packet_the_way_the_camera_sent_it() -> None:
     """One packet end to end: RTP header, AU header section, Access Unit in, ADTS frame out --
     the seven bytes FFmpeg's own writer produces for the same config, in front of the same
@@ -558,3 +838,12 @@ def test_a_primer_fill_element_does_not_become_the_channel_count() -> None:
     stream. The depacketizer is told the channels rather than reading them, so this is about
     the reading itself being unavailable -- the session is what scans on."""
     assert stream_channels(bytes([0b110_00000])) is None
+
+
+def test_a_fragment_start_naming_nal_type_zero_is_dropped() -> None:
+    """F15: type 0 is 'unspecified' -- the single-NAL path drops it, so a fragment
+    must not reassemble into it either; the two paths used to disagree."""
+    h264 = RtpDepacketizer(H264)
+    # FU indicator 0x7c (F=0, NRI=3, type 28) with FU header 0x80 (start, type 0).
+    assert h264.feed(rtp_packet(b"\x7c\x80" + b"\xaa" * 4, sequence=1)) == b""
+    assert h264.dropped == 1

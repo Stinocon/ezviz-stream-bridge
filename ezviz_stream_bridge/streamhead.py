@@ -19,6 +19,7 @@ import base64
 import binascii
 from dataclasses import dataclass
 
+from .h264 import pps_problem, sps_problem
 from .hevc import sets_problem, unit_problem
 from .rtp import _H264_PROFILES, H264, HEVC, detect_codec
 
@@ -34,6 +35,18 @@ _START_CODE = b"\x00\x00\x00\x01"
 _SHORT_START_CODE = b"\x00\x00\x01"
 # A NAL unit shorter than this carries no type byte and a body: not a parameter set.
 _MIN_NAL_BYTES = 2
+
+# The largest head this module will read (HEAD-02): a codec header is tens of bytes,
+# and anything past this is not a head -- it is input no camera framed that the scans
+# below would still walk byte by byte, charged to every join's start-up.
+_MAX_HEAD_BYTES = 64 * 1024
+# Candidate PPS starts tried from the end of an embedded head before giving up:
+# bounds the parse count on a head full of PPS-shaped bytes (F5).
+_MAX_EMBEDDED_ATTEMPTS = 8
+# The base64 that much head comes to, padded: a text longer than this cannot decode to
+# a head the byte bound still admits, and refusing it up front keeps the decode's own
+# allocation from growing with whatever the handshake carried.
+_MAX_HEAD_CHARS = _MAX_HEAD_BYTES * 4 // 3 + 4
 
 
 @dataclass(frozen=True)
@@ -62,13 +75,19 @@ def decode(text: str | None) -> bytes | None:
 
     ``validate`` is the point: a field that is raw binary went through pyezvizapi's
     utf-8 replacement and is already lost, and guessing an encoding for it would hand
-    FFmpeg sets no camera ever sent.
+    FFmpeg sets no camera ever sent. So is the size cap (HEAD-02): the head is
+    untrusted input with no length the protocol declares, and a head no camera sends
+    is refused rather than parsed.
     """
     if not text:
+        return None
+    if len(text) > _MAX_HEAD_CHARS:
         return None
     try:
         data = base64.b64decode(text.strip(), validate=True)
     except (binascii.Error, ValueError):
+        return None
+    if len(data) > _MAX_HEAD_BYTES:
         return None
     return data or None
 
@@ -105,7 +124,9 @@ def _embedded_sets(data: bytes) -> HeadSets | None:
     reads as an H.264 SPS header with a real profile, followed by one that reads as a
     PPS, is where they start; the SPS runs to the PPS, and the PPS to the end of the
     head -- the last thing the structure carries. The bar stays the decoder's: a
-    header that names no real profile is refused, not guessed from.
+    header that names no real profile is refused, not guessed from -- and so is a
+    body behind one that does not read as the set it claims (`h264.py`), because a
+    clear header is exactly what a camera with Video Encryption on still sends.
     """
     sps_at = -1
     for position in range(len(data) - 1):
@@ -118,20 +139,36 @@ def _embedded_sets(data: bytes) -> HeadSets | None:
             break
     if sps_at < 0:
         return None
-    for position in range(sps_at + 1, len(data)):
+    # The PPS is the last thing the structure carries, so candidate PPS starts
+    # are walked from the end backwards: each candidate costs one parse of a
+    # bounded prefix, instead of the forward scan's re-parse of a growing
+    # prefix per position -- which was O(n^2) over an untrusted head (measured
+    # ~60 s at the 64 KiB bound). Attempts are capped: a head full of PPS-shaped
+    # bytes must not buy a parse per byte either.
+    attempts = 0
+    for position in range(len(data) - 1, sps_at, -1):
         if data[position] & 0x80 == 0 and data[position] & 0x1F == _H264_PPS_TYPE:
             sps = data[sps_at:position].rstrip(b"\x00")
             pps = data[position:].rstrip(b"\x00")
-            if len(sps) >= _MIN_NAL_BYTES and len(pps) >= _MIN_NAL_BYTES:
+            if (
+                len(sps) >= _MIN_NAL_BYTES
+                and len(pps) >= _MIN_NAL_BYTES
+                and sps_problem(sps) is None
+                and pps_problem(pps) is None
+            ):
                 return HeadSets(H264, (), (sps,), (pps,))
+            attempts += 1
+            if attempts >= _MAX_EMBEDDED_ATTEMPTS:
+                break
     return None
 
 
 def parameter_sets(data: bytes) -> HeadSets | None:
     """The complete, readable sets a decoded head carries, or None.
 
-    The bar is the one the rest of the bridge already applies: an H.264 SPS has to
-    name a real profile and an HEVC set has to read as the type it claims (see
+    The bar is the one the rest of the bridge already applies: an H.264 set has to
+    *read* as the set it claims -- a real profile and the fields behind it (see
+    ``h264.py``) -- and an HEVC set has to read as the type it claims (see
     ``hevc.py``), because a head is served to a decoder, not to a hope.
     """
     vps: list[bytes] = []
@@ -143,9 +180,13 @@ def parameter_sets(data: bytes) -> HeadSets | None:
         if len(unit) < _MIN_NAL_BYTES:
             continue
         if detect_codec(unit) == H264:
-            sps.append(unit)
+            # The profile byte was the whole bar once, and one encrypted body in
+            # sixteen clears it (PS-02): the fields behind it decide from here.
+            if sps_problem(unit) is None:
+                sps.append(unit)
         elif unit[0] & 0x1F == _H264_PPS_TYPE:
-            pps.append(unit)
+            if pps_problem(unit) is None:
+                pps.append(unit)
         else:
             kind = (unit[0] >> 1) & 0x3F
             group = hevc_groups.get(kind)

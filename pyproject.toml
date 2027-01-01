@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ezviz-stream-bridge"
-version = "0.5.8"
+version = "0.5.9"
 description = "Serve EZVIZ camera video and audio as local MPEG-TS for go2rtc, Frigate and Home Assistant"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -20,8 +20,15 @@ keywords = ["ezviz", "home-assistant", "frigate", "go2rtc", "mpegts", "rtsp"]
 # 3.x may break either without warning, so it stays out until it is verified.
 # paho-mqtt is a direct import of the telemetry process; it arrives with
 # pyezvizapi anyway, but a direct import rides on a transitive guarantee only
+# until the day pyezvizapi drops it. The lower bound is 2.1 and the major is
+# capped at <3: the 2.x line rebuilt the callback API around the v2
+# CallbackAPIVersion, which the telemetry process drives. An untested 3.x may
+# break it without warning, so it stays out until it is verified.
+# pycryptodome is a direct import of the shipped decrypt module and of
+# tools/check_media_key.py (from Crypto.Cipher import AES); it arrives with
+# pyezvizapi anyway, but a direct import rides on a transitive guarantee only
 # until the day pyezvizapi drops it.
-dependencies = ["pyezvizapi>=2.9.1,<3", "paho-mqtt>=2.1"]
+dependencies = ["pyezvizapi>=2.9.1,<3", "paho-mqtt>=2.1,<3", "pycryptodome>=3.20"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]

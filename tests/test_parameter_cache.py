@@ -84,6 +84,7 @@ def test_a_malformed_entry_is_skipped_without_losing_the_good_one(tmp_path: Path
     cache_file.write_text(
         json.dumps(
             {
+                "v": 2,  # the current format version; older files are ignored whole
                 "rtp": {
                     "GOOD": {"codec": "h264", "payload_type": 96, "prelude": "AAAB"},
                     "BAD": {"codec": "h264", "payload_type": 96, "prelude": "not base64!!"},
@@ -135,3 +136,45 @@ def test_an_unwritable_file_does_not_fail_the_remember() -> None:
     parameter_cache.remember(_SERIAL, "h264", 96, b"\x00\x00\x00\x01\x67")
 
     assert parameter_cache.cached(_SERIAL) == ("h264", 96, b"\x00\x00\x00\x01\x67")
+
+
+def test_an_oversized_prelude_is_not_cached(tmp_path: Path) -> None:
+    """A relay that keeps sending set-shaped units must not grow a per-camera
+    entry without bound: real sets are a few hundred bytes."""
+    cache_file = tmp_path / "ezviz_parameter_sets.json"
+    parameter_cache.clear()
+    parameter_cache.use_file(cache_file)
+    try:
+        parameter_cache.remember(_SERIAL, "h264", 96, b"\x00" * (65 * 1024))
+        assert parameter_cache.cached(_SERIAL) is None
+        assert not cache_file.exists()
+
+        parameter_cache.remember(_SERIAL, "h264", 96, b"\x00\x00\x00\x01\x67\x42")
+        assert parameter_cache.cached(_SERIAL) is not None
+    finally:
+        parameter_cache.clear()
+
+
+def test_a_cache_written_under_an_older_format_is_ignored(tmp_path: Path) -> None:
+    """F13: entries are not re-validated on load, so a file written before the set
+    validation was strengthened must not keep feeding its preludes to joins."""
+    cache_file = tmp_path / "ezviz_parameter_sets.json"
+    cache_file.write_text(
+        json.dumps(
+            {
+                "rtp": {
+                    _SERIAL: {"codec": "h264", "payload_type": 96, "prelude": "AAAB"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    parameter_cache.clear()
+    parameter_cache.use_file(cache_file)
+    assert parameter_cache.cached(_SERIAL) is None
+
+    # ...and a write must not merge the old entries forward either.
+    parameter_cache.remember(_SERIAL, "h264", 96, b"\x00\x00\x00\x01\x67\x42")
+    merged = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert merged["v"] == 2
+    assert merged["rtp"][_SERIAL]["prelude"] != "AAAB"

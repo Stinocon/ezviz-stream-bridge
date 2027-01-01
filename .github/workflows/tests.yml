@@ -48,9 +48,11 @@ jobs:
           # 3.13 because that is what the add-on image runs: its base is Debian trixie.
           python-version: "3.13"
 
-      # --frozen: install exactly what uv.lock pins, and do not let a resolver pick anything newer.
+      # --locked: install what uv.lock pins and let uv verify the lock against pyproject. The
+      # lock as-is without any check would pass a stale lock unnoticed -- it currently says
+      # version 0.5.2 while pyproject says 0.5.8 -- so the failure surfaces here instead.
       - name: Install the locked environment
-        run: uv sync --frozen --extra dev
+        run: uv sync --locked --extra dev
 
       - name: Lint
         id: lint

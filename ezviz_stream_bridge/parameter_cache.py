@@ -22,12 +22,12 @@ from __future__ import annotations
 import base64
 import json
 import logging
-import os
 import threading
 from pathlib import Path
 from typing import Any
 
 from .mpeg_ps import ParameterSets as PsParameterSets
+from .token import write_owner_only
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -44,6 +44,15 @@ _CACHE_FILE: Path | None = None
 # in-memory cache would erase what the other cameras' proxies had written.
 _DIRTY_RTP: set[str] = set()
 _DIRTY_PS: set[str] = set()
+
+# Real parameter sets are a few hundred bytes; the bound keeps a relay that sends
+# set-shaped units from growing a per-camera entry without limit (CACHE-02).
+_MAX_PRELUDE_BYTES = 64 * 1024
+
+# The on-disk format version. Bumped when the validation behind the entries
+# changes, so a cache written under weaker rules is discarded instead of served
+# (F13: entries are not re-validated on load).
+_CACHE_FORMAT_VERSION = 2
 
 
 def use_file(path: Path) -> None:
@@ -64,6 +73,13 @@ def _load_locked(path: Path) -> None:
     except (OSError, ValueError):
         return
     if not isinstance(raw, dict):
+        return
+    if raw.get("v") != _CACHE_FORMAT_VERSION:
+        # A cache written by a version whose set validation was weaker keeps
+        # feeding ciphertext to every join after the upgrade (F13): entries are
+        # not re-validated on load, so the format version is the gate. The cache
+        # is an optimisation over the camera's next keyframe -- starting cold
+        # once costs a wait, serving poison costs a broken picture.
         return
     rtp = raw.get("rtp")
     if isinstance(rtp, dict):
@@ -160,11 +176,14 @@ def _save_locked() -> None:
         existing = json.loads(_CACHE_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         existing = {}
-    if not isinstance(existing, dict):
+    if not isinstance(existing, dict) or existing.get("v") != _CACHE_FORMAT_VERSION:
+        # A file written under an older format is not merged forward: its entries
+        # were validated by weaker rules and must not survive the upgrade (F13).
         existing = {}
     rtp = existing.get("rtp")
     ps = existing.get("ps")
     payload: dict[str, Any] = {
+        "v": _CACHE_FORMAT_VERSION,
         "rtp": dict(rtp) if isinstance(rtp, dict) else {},
         "ps": dict(ps) if isinstance(ps, dict) else {},
     }
@@ -177,11 +196,12 @@ def _save_locked() -> None:
         }
     for serial in _DIRTY_PS:
         payload["ps"][serial] = _encode(_PS_PARAMETER_SETS[serial])
-    tmp = _CACHE_FILE.with_name(_CACHE_FILE.name + ".tmp")
     try:
-        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as handle:
-            json.dump(payload, handle)
-        os.replace(tmp, _CACHE_FILE)
+        # The same discipline as every other file the bridge writes (token.py's
+        # write_owner_only): a unique O_EXCL temporary name, so the per-camera proxy
+        # processes that all write this shared file cannot collide on one fixed tmp
+        # name mid-write, owner-only from the first byte, fsync before the rename.
+        write_owner_only(_CACHE_FILE, json.dumps(payload))
     except OSError as err:
         _LOGGER.warning("The parameter-set cache could not be written to %s (%s)", _CACHE_FILE, err)
         return
@@ -191,6 +211,17 @@ def _save_locked() -> None:
 
 def remember(serial: str, codec: str, payload_type: int, prelude: bytes) -> None:
     """Keep the Annex-B parameter sets an RTP stream of `serial` opened with."""
+    if len(prelude) > _MAX_PRELUDE_BYTES:
+        # Real sets are a few hundred bytes. A relay that keeps sending set-shaped
+        # units must not turn the cache into an unbounded per-camera blob that is
+        # persisted and re-loaded at every proxy start.
+        _LOGGER.warning(
+            "Parameter-set prelude for %s is %d bytes, over the %d-byte cache bound: not cached.",
+            serial,
+            len(prelude),
+            _MAX_PRELUDE_BYTES,
+        )
+        return
     with _PARAMETER_SETS_LOCK:
         _PARAMETER_SETS[serial] = (codec, payload_type, prelude)
         _DIRTY_RTP.add(serial)
@@ -205,6 +236,17 @@ def cached(serial: str) -> tuple[str, int, bytes] | None:
 
 def remember_ps(serial: str, sets: PsParameterSets) -> None:
     """Keep the parameter sets, and their PS framing, an MPEG-PS stream opened with."""
+    size = len(sets.pack_header) + sum(
+        len(unit) for unit in (*sets.vps, *sets.sps, *sets.pps)
+    )
+    if size > _MAX_PRELUDE_BYTES:
+        _LOGGER.warning(
+            "Parameter sets for %s are %d bytes, over the %d-byte cache bound: not cached.",
+            serial,
+            size,
+            _MAX_PRELUDE_BYTES,
+        )
+        return
     with _PARAMETER_SETS_LOCK:
         _PS_PARAMETER_SETS[serial] = sets
         _DIRTY_PS.add(serial)

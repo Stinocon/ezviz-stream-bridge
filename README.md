@@ -101,7 +101,10 @@ The VTM session comes from [pyezvizapi](https://github.com/RenierM26/pyEzvizApi)
 This project is the part that has to keep working for weeks unattended:
 
 - **One supervised proxy per camera**, restarted with a growing, capped delay. A camera that
-  cannot work — a serial that is not on the account — backs off instead of looping.
+  cannot work — a serial that is not on the account — backs off instead of looping. Every 60 s
+  the supervisor also GETs each running proxy's `/status` on 127.0.0.1, and three consecutive
+  failures terminate the proxy so it comes back through the same backoff: a proxy that is
+  alive but wedged no longer stays dark forever.
 - **On-demand by construction, shared, and instrumented.** Concurrent HTTP connections for one
   camera share a VTM session and FFmpeg remux. Each connection still has its own id, source
   address and User-Agent in the log. A late join gets a bounded rolling MPEG-TS tail, then the
@@ -356,7 +359,11 @@ for the cameras with Video Encryption on.
 Keys a two-factor or encrypted-camera setup adds are left out above too: `mfa_code` (the
 verification code EZVIZ emails when a fresh login asks for one), `decrypt_encrypted_video`
 and `media_key_code`. The MQTT telemetry keys (`mqtt_host` and friends, empty host = off) are
-documented in the add-on README's telemetry section, which is where the feature lives.
+documented in the add-on README's telemetry section, which is where the feature lives. One of
+them is `mqtt_tls` (boolean, default `false`): it wraps the connection to the broker in TLS
+with the system's certificate authorities. Recommended for any broker that is not on the same
+host — the config warns when a non-loopback `mqtt_host` is combined with credentials and no
+TLS, because that sends the broker login and every camera state in cleartext.
 
 Three more are optional because their defaults live in the proxy: `first_video_timeout`
 (seconds a session waits for the camera's first video packet, 25 by default, `0` waits
@@ -392,15 +399,30 @@ The stream's port also answers `GET /status` with a small JSON document (the cam
 how many consumers are connected, how many cloud sessions are open, how many the proxy has
 opened, consecutive failed wake-ups, cooldown seconds remaining, uptime) — handy to check
 "is anything watching this camera", logged like any other connection. `/status` is a reserved
-path: `--path /status` is refused at start-up. The stream port is unauthenticated, so map it
-only on a trusted network.
+path: `--path /status` is refused at start-up. The stream itself stays unauthenticated — map
+the port only to a trusted network. The one guarded exception on the same port is `/reboot`,
+below.
 
 The same port also answers `POST /reboot` with the one deliberate mutation on it: the
 cloud is asked to restart the camera, the answer says whether it acknowledged, and the
 request is logged like any other connection. It exists because a camera whose stream has
 gone dry may need exactly that restart — and because the bridge's own log is where the
-effect belongs, a minute later, when the camera's first LAN attempt meets it fresh. Same
-trust rule as the stream itself: the port is unauthenticated.
+effect belongs, a minute later, when the camera's first LAN attempt meets it fresh.
+
+Unlike the stream, `/reboot` requires a shared secret: it answers 403 unless the add-on's
+`reboot_token` option is set, and the caller must send the token in the `X-Reboot-Token`
+header. The reason is CORS. Reading the stream is a `GET`, but a `POST` is what a web page
+can drive cross-origin without asking: a header-less `POST` is a *simple request*, which any
+page you visit on the LAN can fire at this port with plain JavaScript and no preflight. That
+is tolerable for a stream that is public on the network anyway; it is not tolerable for a
+state-changing action on a physical device.
+
+```bash
+curl -X POST -H 'X-Reboot-Token: <the value of the reboot_token option>' \
+    http://<ha-ip>:8558/reboot
+```
+
+`8558` here is the camera's mapped stream port, the same one the `.ts` URL uses.
 
 ## Investigation tools
 
@@ -411,7 +433,17 @@ own equipment only.
 python3 tools/probe_local_ports.py <camera-ip> 120   # TCP/UDP state, awake vs asleep
 python3 tools/sadp_probe.py <camera-ip>              # SADP discovery + UDP signaling
 python3 tools/analyze_l2_frames.py <capture.pcap>    # parse the proprietary 0x8d8d frames
+.venv/bin/python tools/check_media_key.py <capture>  # test a verification code, offline
+python3 tools/p2p_arp_analyze.py <pcap> <mac> <ip>   # live view: LAN-local or cloud relay?
+python3 tools/probe_local_sdk_register.py --serial <serial> --host <ip> --token-file <file>
 ```
+
+`check_media_key` — run with the project venv, it needs `pycryptodome` — tests a typed
+verification code against the encrypted parameter sets in a capture, entirely offline: no
+cloud request, no camera wake-up, and the code is read through `getpass` so it stays out of
+shell history. `probe_local_sdk_register` is **not** read-only: it makes cloud calls that can
+email a verification code to the account, and its connections wake a battery camera exactly
+the way a consumer's would.
 
 They are kept here because the negative results are the useful ones: they are what tells you
 this camera has no local listener, rather than that you configured something wrong.

@@ -35,6 +35,10 @@ def read_pcap(path: str) -> list[bytes]:
     while offset + 16 <= len(blob):
         _, _, caplen, _ = struct.unpack_from(endian + "IIII", blob, offset)
         offset += 16
+        if offset + caplen > len(blob):
+            # A record header claiming more bytes than the file holds would
+            # otherwise yield a silently truncated frame.
+            raise SystemExit(f"truncated record at offset {offset} (caplen {caplen})")
         frames.append(blob[offset : offset + caplen])
         offset += caplen
     return frames
@@ -81,6 +85,10 @@ def main() -> int:
 
     print("\n--- struttura del payload (primo frame) ---")
     body = payloads[0]
+    # The header fields below are read at fixed offsets up to 0x16 (22); a shorter
+    # body would crash unpack_from before any summary was printed.
+    if len(body) < 22:
+        raise SystemExit(f"primo payload 0x8d8d troppo corto ({len(body)}B) per l'intestazione")
     ip_field = body[0:16].split(b"\x00", 1)[0].decode("ascii", "replace")
     print(f"[0x00:0x10] IP ASCII null-padded : {ip_field!r}")
     print(f"[0x10:0x14] u32 LE               : {struct.unpack_from('<I', body, 16)[0]}")

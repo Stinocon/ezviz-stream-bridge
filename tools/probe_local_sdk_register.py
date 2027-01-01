@@ -22,7 +22,11 @@ Per cycle:
     4. probe both ports at 1 Hz for --watch seconds
     5. attempt the real local-SDK connect while still inside the window
 
-Read-only: no device configuration is changed.
+NOT read-only. No device configuration is changed, but the cloud calls have
+real side effects: register_p2p_session() and the CAS getDevOperationCode
+request can email the account owner a verification code, and the local-SDK
+connect opens a stream that wakes a battery camera (waking it costs battery
+and puts it into its active window). Expect those effects on every run.
 
 Usage:
     python3 probe_local_sdk_register.py --serial ABC123456 --host 192.0.2.34 \

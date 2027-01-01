@@ -39,6 +39,7 @@ from pyezvizapi.streaming.cloud.protocol import VtmChannel, rtp_payload
 
 from . import parameter_cache, streamhead
 from .decrypt import NalBodyDecryptor, PsVideoDecryptor, decrypt_ps
+from .h264 import pps_problem, sps_problem
 from .hevc import unit_problem
 from .mpeg_ps import DEFAULT_PACK_HEADER, ProgramStreamInspector
 from .mpeg_ps import ParameterSets as PsParameterSets
@@ -184,6 +185,14 @@ _OUTPUT_POLL_INTERVAL = 0.5
 _WRITER_JOIN_TIMEOUT = 5.0
 _FFMPEG_REAP_TIMEOUT = 2.0
 
+# The wait after SIGKILL is a poll against a deadline, not `Popen.wait()`: a process the
+# kernel cannot reap -- D state, a hung filesystem, a wedged device -- ignores even the
+# kill, and an unbounded wait there would hold the teardown, and the consumer's thread
+# with it, for as long as the kernel keeps the process (SESS-03). A few seconds of
+# polling, then a warning and the teardown moves on without the exit status.
+_FFMPEG_KILL_WAIT = 3.0
+_FFMPEG_KILL_POLL = 0.05
+
 # FFmpeg exits with 0 when the input ends cleanly and with -15 when we terminate it;
 # anything else is a real remux failure worth reporting.
 _EXPECTED_FFMPEG_CODES = (0, -15)
@@ -250,16 +259,29 @@ def _prelude_is_complete(prelude: bytes, codec: str) -> bool:
     makes FFmpeg refuse the join until the camera's next keyframe, which is the
     noise the PS path's `complete` check exists to prevent. Judged from the units'
     own headers, the same way `parameter_sets` collected them.
+
+    The scan is a single pass with an integer offset, the same rewrite as
+    `parameter_sets` (M-7): the re-slicing loop it replaces copied the remaining
+    bytes once per unit, and a prelude is the one Annex-B buffer this module
+    builds without a packet-count bound on its way in.
     """
     kinds: set[int] = set()
-    rest = prelude
-    while (unit := _annex_b_head(rest)) is not None:
+    offset = 0
+    while (start := prelude.find(_START_CODE, offset)) >= 0:
+        end = prelude.find(_START_CODE, start + len(_START_CODE))
+        unit = (
+            prelude[start + len(_START_CODE) :]
+            if end < 0
+            else prelude[start + len(_START_CODE) : end]
+        )
         if unit:
             if codec == H264:
                 kinds.add(unit[0] & 0x1F)
             else:
                 kinds.add((unit[0] >> 1) & 0x3F)
-        rest = rest[rest.find(_START_CODE) + len(unit) + len(_START_CODE) :]
+        if end < 0:
+            break
+        offset = end
     if codec == H264:
         return _H264_SPS in kinds and _H264_PPS in kinds
     return all(kind in kinds for kind in (32, 33, 34))
@@ -441,12 +463,7 @@ class CloudSession:
 
     def run(self, output: BinaryIO) -> None:
         """Stream the camera to `output` until it ends, fails, or `abort()` is called."""
-        stream = open_cloud_stream(
-            self._client,
-            self._serial,
-            timeout=VTM_SOCKET_TIMEOUT,
-            socket_factory=self._make_socket,
-        )
+        stream = self._open_stream()
 
         ffmpeg: subprocess.Popen[bytes] | None = None
         writer: threading.Thread | None = None
@@ -535,6 +552,27 @@ class CloudSession:
                 raise PyEzvizError(f"FFmpeg exited with status {code}")
 
     # -- internals ---------------------------------------------------------------
+
+    def _open_stream(self) -> Any:
+        """Open the cloud stream, aborting the session if the library cannot.
+
+        The library connects through our socket factory, so by the time it raises -- a
+        refused handshake, a redirect that failed -- the factory has usually already
+        stored a live socket, and without this abort it is nobody's to close: `run()`'s
+        teardown never runs without a stream, so the session would hold the connection
+        open for as long as it exists (SESS-02). Aborting is the one path that reaches
+        the stored reference, and it is idempotent against the teardown's own call.
+        """
+        try:
+            return open_cloud_stream(
+                self._client,
+                self._serial,
+                timeout=VTM_SOCKET_TIMEOUT,
+                socket_factory=self._make_socket,
+            )
+        except BaseException:
+            self.abort("open failed")
+            raise
 
     def _make_socket(self, address: tuple[str, int], timeout: float | None) -> Any:
         """Create the VTM socket and keep a reference so `abort()` can shut it down.
@@ -1063,7 +1101,7 @@ class CloudSession:
                 payload_type = _payload_type_of(body)
                 break
         if codec is not None:
-            if self._rtp_sets_do_not_read(packets, codec):
+            if self._rtp_sets_do_not_read(packets, codec, payload_type):
                 if self._media_key is None:
                     # The sets do not read and there is no key to try: this is what a
                     # camera with Video Encryption on sends, and the MPEG-PS path
@@ -1090,18 +1128,26 @@ class CloudSession:
                     return _PayloadPlan(
                         transport, found_codec, found_codec, found_type, packets
                     )
-                self._rtp_key_refused = True
+                # The trial failed -- and that proves far less than it used to.
+                # A structural refusal of a legal-but-unusual CLEAR set (an
+                # unassigned level, a padded tail) looks exactly like a wrong key,
+                # and the old response -- a sticky refusal plus the mpeg plan,
+                # which serves nothing -- killed a clear stream and blamed the
+                # operator's verification code for it (F1). Serve the stream as
+                # the clear headers named it: if it is genuinely encrypted with
+                # a wrong key, FFmpeg's own probe refuses the garbage inside its
+                # normal budget, which is the same visible outcome without the
+                # false accusation and without poisoning the session.
                 _LOGGER.warning(
-                    "[FFmpeg] %sthis %s stream's parameter sets do not read even after "
-                    "trying the stored media key: the key is wrong, or the stream is "
-                    "encrypted some other way",
+                    "[FFmpeg] %sthis %s stream's parameter sets do not read, and the "
+                    "stored media key did not decrypt them: the key is wrong or "
+                    "stale, or the sets are legal but unusual. Serving the stream "
+                    "as named -- if the picture is garbage, set the camera's "
+                    "verification_code and restart",
                     self._label(),
                     codec,
                 )
-                # Final, exactly as the MPEG-PS refusal is: falling through would
-                # answer the cached sets a line later and promise a clean picture
-                # the refused key can never deliver.
-                return _PayloadPlan(transport, _MPEG_PS_DEMUXER, None, None, packets)
+                return _PayloadPlan(transport, codec, codec, payload_type, packets)
             self._remember_parameter_sets(packets, codec, payload_type)
             return _PayloadPlan(transport, codec, codec, payload_type, packets)
         if self._media_key is not None and not self._rtp_key_refused:
@@ -1405,23 +1451,35 @@ class CloudSession:
             return None
         return self._HEVC_SET_KINDS.get((unit[0] >> 1) & 0x3F)
 
-    def _rtp_sets_do_not_read(self, packets: tuple[bytes, ...], codec: str) -> bool:
+    def _rtp_sets_do_not_read(
+        self, packets: tuple[bytes, ...], codec: str, payload_type: int | None
+    ) -> bool:
         """True when the parameter sets this prefix carries cannot be read as such.
 
-        An HEVC set names itself in its clear two-byte header, so the plain detection
-        finds a codec even on an encrypted stream; whether the set is usable is a
-        question about its body, which is where the encryption lives. H.264 has no
-        reader here and its detection already failed on encrypted bytes, so the answer
-        for it is "they read" -- the caller only asks when detection succeeded.
+        A set names itself in its clear NAL header, so plain detection finds a codec
+        even on an encrypted stream; whether the set is usable is a question about
+        its body, which is where the encryption lives. Both codecs have a structural
+        reader now (hevc.unit_problem, h264.sps_problem/pps_problem), so an H.264
+        set whose body is ciphertext is refused the same way -- before the header-
+        only check's ~6% false-pass could cache it and serve it as a prelude.
+
+        The depacketize is filtered to the video's own payload type when the caller
+        knows it: a second payload type's bytes (metadata) must not be structurally
+        parsed as this video's sets, where one refusal would condemn the stream.
         """
-        if codec != HEVC:
-            return False
-        annex = self._depacketize_prefix(packets, codec, payload_type=None)
+        annex = self._depacketize_prefix(packets, codec, payload_type=payload_type)
         rest = annex
         while (unit := _annex_b_head(rest)) is not None:
-            kind = self._hevc_set_kind(unit)
-            if kind is not None and unit_problem(kind, unit) is not None:
-                return True
+            if codec == HEVC:
+                kind = self._hevc_set_kind(unit)
+                if kind is not None and unit_problem(kind, unit) is not None:
+                    return True
+            elif unit:
+                kind = unit[0] & 0x1F
+                if kind == _H264_SPS and sps_problem(unit) is not None:
+                    return True
+                if kind == _H264_PPS and pps_problem(unit) is not None:
+                    return True
             start = rest.find(_START_CODE)
             rest = rest[start + len(unit) + len(_START_CODE) :]
         return False
@@ -1477,9 +1535,12 @@ class CloudSession:
         decrypted with that header size, and read again. The candidate whose parameter
         sets read is the codec -- an H.264 set reading is itself the proof, because the
         byte that names its profile was encrypted; an HEVC set is checked field by
-        field, because its clear header would accept anything. On success the session
-        decrypts its elementary stream from here on, and the sets are cached already
-        decrypted, so a later join is handed clear ones.
+        field, because its clear header would accept anything. An H.264 candidate also
+        collects the PPS units behind the SPS that named it: the completeness rule the
+        cache write goes through demands both kinds, and a PPS is only identifiable
+        once the codec is named (RTP-05). On success the session decrypts its
+        elementary stream from here on, and the sets are cached already decrypted, so
+        a later join is handed clear ones.
         """
         for candidate, header_size in ((HEVC, 2), (H264, 1)):
             annex = self._depacketize_prefix(packets, candidate, payload_type=None)
@@ -1487,20 +1548,7 @@ class CloudSession:
                 continue
             decryptor = NalBodyDecryptor(self._media_key, nalu_header_size=header_size)
             decrypted = decryptor.feed(annex) + decryptor.flush()
-            units = []
-            rest = decrypted
-            while (unit := _annex_b_head(rest)) is not None:
-                # Advance before deciding anything about the unit: the decision's
-                # `continue` must not skip the advance, or an unreadable set would
-                # pin this loop on its own bytes forever.
-                start = rest.find(_START_CODE)
-                rest = rest[start + len(unit) + len(_START_CODE) :]
-                if _detect_parameter_set(unit) == candidate:
-                    if candidate == HEVC:
-                        kind = self._hevc_set_kind(unit)
-                        if kind is None or unit_problem(kind, unit) is not None:
-                            continue
-                    units.append(unit)
+            units = self._collect_decrypted_sets(decrypted, candidate)
             if not units:
                 continue
             # The payload type has to be the one that carried the sets -- a plurality
@@ -1566,6 +1614,51 @@ class CloudSession:
             )
             return candidate, payload_type
         return None
+
+    def _collect_decrypted_sets(self, decrypted: bytes, candidate: str) -> list[bytes]:
+        """The parameter-set units a decrypted prefix reads under this candidate.
+
+        Only a set that reads names the candidate, and only those units open the list --
+        an H.264 SPS reading once decrypted is itself the proof, and an HEVC set is
+        checked field by field because its clear header would accept anything. Behind
+        the SPS that named an H.264 candidate the PPS units are collected too: a PPS
+        cannot name the candidate (`_detect_parameter_set` takes SPSs only, because 0x48
+        is also an HEVC filler unit), but once the candidate is named a type-8 unit is
+        identifiable, and without it the prelude the trial builds never holds kinds
+        {7, 8} -- the completeness check refused every successful H.264 trial and the
+        cache write never happened, so a later join of an encrypted H.264 camera opened
+        on nothing (RTP-05).
+        """
+        units: list[bytes] = []
+        named = False
+        rest = decrypted
+        while (unit := _annex_b_head(rest)) is not None:
+            # Advance before deciding anything about the unit: the decision's
+            # `continue` must not skip the advance, or an unreadable set would
+            # pin this loop on its own bytes forever.
+            start = rest.find(_START_CODE)
+            rest = rest[start + len(unit) + len(_START_CODE) :]
+            if _detect_parameter_set(unit) == candidate:
+                if candidate == HEVC:
+                    kind = self._hevc_set_kind(unit)
+                    if kind is None or unit_problem(kind, unit) is not None:
+                        continue
+                elif sps_problem(unit) is not None:
+                    # A wrong key decrypts to garbage that false-passes the clear
+                    # header ~6% of the time; only a set that reads structurally
+                    # proves the key, the same rule the HEVC candidate applies.
+                    continue
+                named = True
+                units.append(unit)
+            elif (
+                candidate == H264
+                and named
+                and unit
+                and unit[0] & 0x1F == _H264_PPS
+                and pps_problem(unit) is None
+            ):
+                units.append(unit)
+        return units if named else []
 
     def _engage_ps_decryption(self, nalu_header_size: int) -> None:
         """Turn on the session's program-stream decryption with the given header size.
@@ -1684,7 +1777,7 @@ class CloudSession:
     def _warn_unreadable_parameter_sets(
         self, inspector: ProgramStreamInspector, trial_failure: str | None = None
     ) -> None:
-        """Say, once per session, that the camera's HEVC parameter sets do not read, and why.
+        """Say, once per session, that the camera's parameter sets do not read, and why.
 
         The FFmpeg errors this replaces as the first thing in the log -- `VPS 6 does not
         exist`, `PPS id out of range` -- name the symptom and not the cause, and the cause is
@@ -1701,25 +1794,27 @@ class CloudSession:
         self._warned_unreadable_sets = True
         if self._media_key is not None:
             _LOGGER.warning(
-                "[FFmpeg] %sthe camera's HEVC parameter sets do not read (%d refused, first: %s), "
+                "[FFmpeg] %sthe camera's %s parameter sets do not read (%d refused, first: %s), "
                 "and the stored media key did not make them read either: the key is likely "
                 "not this camera's -- the cloud's copy can be stale. Put the camera's "
                 "verification code (the add-on's verification_code option, printed on the "
                 "device) in and restart, or turn Video Encryption off for this camera in "
                 "the EZVIZ app. %s",
                 self._label(),
+                inspector.codec,
                 inspector.rejected,
                 inspector.rejection,
                 trial_failure or "",
             )
             return
         _LOGGER.warning(
-            "[FFmpeg] %sthe camera's HEVC parameter sets do not read (%d refused, first: %s), "
+            "[FFmpeg] %sthe camera's %s parameter sets do not read (%d refused, first: %s), "
             "so FFmpeg cannot decode this stream and they are not cached. That is what a "
             "camera with Video Encryption on sends: turn on the add-on's "
             "decrypt_encrypted_video with the camera's verification_code, or turn Video "
             "Encryption off for this camera in the EZVIZ app and open the stream again",
             self._label(),
+            inspector.codec,
             inspector.rejected,
             inspector.rejection,
         )
@@ -2329,7 +2424,17 @@ class CloudSession:
             ffmpeg.wait(timeout=_FFMPEG_REAP_TIMEOUT)
         except subprocess.TimeoutExpired:
             ffmpeg.kill()
-            ffmpeg.wait()
+            # Bounded, deadline-based: an unbounded `wait()` here is the one place a
+            # process outside this module could hold the teardown forever, and SIGKILL
+            # is not a guarantee either -- see the constants above (SESS-03).
+            deadline = time.monotonic() + _FFMPEG_KILL_WAIT
+            while ffmpeg.poll() is None and time.monotonic() < deadline:
+                time.sleep(_FFMPEG_KILL_POLL)
+            if ffmpeg.poll() is None:
+                _LOGGER.warning(
+                    "[FFmpeg] %sdid not exit even after SIGKILL; giving up on reaping it",
+                    self._label(),
+                )
         # The video's stdin goes through the pipe when one owns it: a wedged pump may
         # still be draining, and closing the bare wrapper would free the descriptor
         # while the pipe's own closed flag still says open -- the one place the

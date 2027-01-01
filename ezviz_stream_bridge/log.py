@@ -45,6 +45,18 @@ class IsoFormatter(logging.Formatter):
         )
 
 
+def single_line(value: str) -> str:
+    """Flatten a client-controlled value onto one log line.
+
+    A folded (obs-fold) header or a topic carrying control characters survives
+    parsing with its CRLF embedded, so a client can put arbitrary text -- fake
+    timestamps, fake severities, fake events -- into lines the log would then
+    carry as its own. One flattened line says what was sent without lending it
+    a line of its own.
+    """
+    return " ".join(value.split())
+
+
 def configure_logging(level: int | str) -> None:
     """Send logs to stdout, which is where the add-on log looks.
 

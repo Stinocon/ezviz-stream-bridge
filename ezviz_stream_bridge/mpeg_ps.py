@@ -15,8 +15,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .h264 import pps_problem, sps_problem
 from .hevc import sets_problem, unit_problem
-from .rtp import H264, HEVC, _detect_parameter_set
+from .rtp import H264, HEVC
 
 _START = b"\x00\x00\x01"
 _PACK = 0xBA
@@ -28,6 +29,7 @@ _MAX_PARAMETER_SETS_PER_TYPE = 64
 _MAX_PARAMETER_SETS_BYTES = 1024 * 1024
 _PES_PACKET_LENGTH_MAX = 0xFFFF
 _HEVC_TYPES = {32: "vps", 33: "sps", 34: "pps"}
+_H264_SPS = 7
 _H264_PPS = 8
 
 # A pack header a session whose prefix carried none can still open a prelude with: the
@@ -155,6 +157,11 @@ class ProgramStreamInspector:
             self._usable = problem is None
         return self._usable
 
+    @property
+    def codec(self) -> str:
+        """The codec the inspector has named, for log lines that must name it."""
+        return H264 if self._h264 else HEVC
+
     def snapshot(self) -> ParameterSets | None:
         if not self.complete or self._video_stream_id is None:
             return None
@@ -172,7 +179,10 @@ class ProgramStreamInspector:
         if self._elementary:
             start = self._elementary.find(_START)
             if start >= 0:
-                self._inspect_nal(bytes(self._elementary[start + len(_START) :]))
+                # The same trailing-zero rule as `_feed_elementary`: a delimiter the
+                # stream ended inside is not the last unit's own bytes.
+                unit = bytes(self._elementary[start + len(_START) :]).rstrip(b"\x00")
+                self._inspect_nal(unit)
             self._elementary.clear()
         return self.snapshot()
 
@@ -249,10 +259,15 @@ class ProgramStreamInspector:
                 if len(self._elementary) > _MAX_PARAMETER_SET:
                     self._elementary.clear()
                 return
-            self._inspect_nal(bytes(self._elementary[first + 3 : second]))
+            # A four-byte delimiter (00 00 00 01) is the three-byte one with a zero in
+            # front, so the scan above finds this unit's end inside the *next* unit's
+            # delimiter, and the zero it begins with rides into the unit. Those zeros
+            # are the delimiter's, never the unit's (PS-01) -- and a parameter set
+            # never ends in a zero byte anyway: its RBSP closes on a stop bit.
+            self._inspect_nal(bytes(self._elementary[first + 3 : second]).rstrip(b"\x00"))
             del self._elementary[:second]
 
-    def _inspect_nal(self, unit: bytes) -> None:
+    def _inspect_nal(self, unit: bytes) -> None:  # noqa: PLR0912 - one unit, one bounded decision tree over two codecs
         if len(unit) < 2 or unit[0] & 0x80:
             return
         if unit[0] & 0x01 == 0 and unit[1] & 0x07 != 0:
@@ -270,22 +285,58 @@ class ProgramStreamInspector:
             # A unit the HEVC reading does not name falls through: an H.264 PPS (0x68)
             # passes that reading without a name, and is still one.
         # H.264 keeps its type in one byte and starts the sets with an odd byte (0x67 for
-        # an SPS, 0x68 for a PPS), which the HEVC reading above refuses. An SPS is named
-        # by the profile it carries; a PPS waits for one, because 0x48 is also an HEVC
-        # filler-data unit and a lone PPS cannot be told from it.
+        # an SPS, 0x68 for a PPS), which the HEVC reading above refuses. The SPS branch
+        # gates on the TYPE byte, not on `_detect_parameter_set`: the type byte stays
+        # clear under encryption while the profile byte behind it is ciphertext, so
+        # gating on the profile is what made an encrypted H.264 camera invisible here --
+        # no rejection counted, no key trial, and the session engaged the HEVC decryptor
+        # on an H.264 stream (F7). `h264.sps_problem` then decides whether the set
+        # reads: a clear header over ciphertext is refused and counted, which is the
+        # encrypted-stream signature this inspector exists to report (PS-02). A PPS
+        # waits for a named codec, because 0x48 is also an HEVC filler-data unit.
         if len(unit) > _MAX_PARAMETER_SET:
             return
-        if _detect_parameter_set(unit) == H264:
+        if unit[0] & 0x1F == _H264_SPS:
+            problem = sps_problem(unit)
+            if problem is not None:
+                self._rejected += 1
+                if self._rejection is None:
+                    self._rejection = problem
+                return
             self._h264 = True
             self._keep("sps", unit)
             for pps in self._h264_pending_pps:
                 self._keep("pps", pps)
             self._h264_pending_pps.clear()
         elif unit[0] & 0x1F == _H264_PPS:
+            problem = pps_problem(unit)
+            if problem is not None:
+                if self._h264:
+                    # Only once the stream has named its codec is a type-8 unit a
+                    # claimed PPS rather than an HEVC filler; a claimed one that does
+                    # not read is the encrypted-stream signature the counter exists
+                    # for, and saying so is what `rejection` is for.
+                    self._rejected += 1
+                    if self._rejection is None:
+                        self._rejection = problem
+                return
             if self._h264:
                 self._keep("pps", unit)
-            elif len(self._h264_pending_pps) < _MAX_PARAMETER_SETS_PER_TYPE:
+            elif (
+                len(self._h264_pending_pps) < _MAX_PARAMETER_SETS_PER_TYPE
+                and self._parameter_bytes() + len(unit) <= _MAX_PARAMETER_SETS_BYTES
+            ):
+                # The pending list is charged against the same byte budget the cache
+                # holds (PS-03): before, its units sat outside the accounting and a
+                # stream that never sent an SPS could park a megabyte here uncounted.
                 self._h264_pending_pps.append(unit)
+
+    def _parameter_bytes(self) -> int:
+        """Bytes the cache and the pending H.264 PPS list hold together, against the one
+        budget both draw on."""
+        cached = sum(len(item) for values in self._sets.values() for item in values)
+        pending = sum(len(item) for item in self._h264_pending_pps)
+        return cached + pending
 
     def _keep(self, name: str, unit: bytes) -> None:
         """Keep one readable unit in its group, within the cache's bounds."""

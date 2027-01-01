@@ -12,6 +12,7 @@ import json
 import logging
 import signal
 import stat
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -1377,3 +1378,106 @@ def test_the_cli_refuses_a_discovery_prefix_the_broker_cannot_match() -> None:
     ]
     with pytest.raises(SystemExit):
         telemetry_module._parse_args(argv)
+
+
+def _argv(*extra: str) -> list[str]:
+    return [
+        "--serial",
+        "BE9999999",
+        "--token-file",
+        "/dev/null",
+        "--mqtt-host",
+        "127.0.0.1",
+        *extra,
+    ]
+
+
+def test_the_mqtt_tls_flag_is_parsed() -> None:
+    assert telemetry_module._parse_args(_argv()).mqtt_tls is False
+    assert telemetry_module._parse_args(_argv("--mqtt-tls")).mqtt_tls is True
+
+
+def test_a_serial_argument_that_is_not_a_serial_is_refused() -> None:
+    """The command-line door applies the configuration's serial rule: a serial is
+    interpolated into MQTT topic strings, metacharacters and all."""
+    with pytest.raises(SystemExit):
+        telemetry_module._parse_args(_argv("--serial", "x/#"))
+
+
+def test_published_serials_entries_are_validated(tmp_path: Path) -> None:
+    """A tampered published-serials file must not put hostile strings into topics."""
+    path = tmp_path / "published.json"
+    path.write_text(json.dumps(["BE9999999", "x/#", "no-digits", 42, ""]))
+    assert _read_published_serials(path) == {"BE9999999"}
+
+
+def test_tls_is_set_on_the_broker_only_when_asked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[_FakeBroker] = []
+
+    class _FakeBroker:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            self.tls_called = False
+            created.append(self)
+
+        def username_pw_set(self, _u: str, _p: str) -> None:
+            return None
+
+        def will_set(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+        def tls_set(self) -> None:
+            self.tls_called = True
+
+        def connect(self, _host: str, _port: int) -> None:
+            return None
+
+        def loop_start(self) -> None:
+            return None
+
+    monkeypatch.setattr(telemetry_module.mqtt, "Client", _FakeBroker)
+    dummy = type("T", (), {"on_message": lambda self, *_a: None})()
+
+    telemetry_module._connect_broker(
+        telemetry_module._parse_args(_argv()), dummy, "", ""
+    )
+    assert created[-1].tls_called is False
+
+    telemetry_module._connect_broker(
+        telemetry_module._parse_args(_argv("--mqtt-tls")), dummy, "", ""
+    )
+    assert created[-1].tls_called is True
+
+
+def test_a_push_and_an_expiry_pass_concurrent_do_not_raise() -> None:
+    """The motion mapping is written on the push thread and iterated on the
+    loop's thread; every access takes the motion lock, so the interleaving that
+    used to raise 'dictionary changed size during iteration' cannot."""
+
+    telemetry, _, _, clock = _telemetry(motion_off_delay=0.5)
+    errors: list[Exception] = []
+
+    def push_loop() -> None:
+        try:
+            for _ in range(200):
+                telemetry.on_push(_push())
+                clock.now += 0.01
+        except Exception as err:  # noqa: BLE001 - collected, not raised here
+            errors.append(err)
+
+    def expire_loop() -> None:
+        try:
+            for _ in range(200):
+                telemetry._expire_motion()  # noqa: SLF001 - the race under test
+                clock.now += 0.01
+        except Exception as err:  # noqa: BLE001
+            errors.append(err)
+
+    threads = [threading.Thread(target=push_loop), threading.Thread(target=expire_loop)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert not errors

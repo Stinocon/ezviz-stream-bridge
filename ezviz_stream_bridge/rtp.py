@@ -32,6 +32,9 @@ from dataclasses import dataclass
 from pyezvizapi.exceptions import PyEzvizError
 from pyezvizapi.streaming.cloud.protocol import rtp_payload
 
+from .h264 import _H264_PROFILES, pps_problem, sps_problem
+from .hevc import unit_problem
+
 H264 = "h264"
 HEVC = "hevc"
 
@@ -50,6 +53,9 @@ _H264_FU_A = 28
 _HEVC_VPS = 32
 _HEVC_SPS = 33
 _HEVC_PPS = 34
+
+# HEVC parameter-set type -> the kind name hevc.unit_problem reads.
+_HEVC_KINDS = {_HEVC_VPS: "vps", _HEVC_SPS: "sps", _HEVC_PPS: "pps"}
 _HEVC_AP = 48
 _HEVC_FU = 49
 
@@ -60,6 +66,10 @@ _HEVC_SINGLE_NAL_MAX = 47
 # The last single-NAL-unit type in RFC 6184: 1-5 are slices, 6-9 SEI and access-unit
 # delimiters, and 10-23 the remaining single units. 24 onwards is STAP-A and the FU forms.
 _H264_SINGLE_NAL_MAX = 23
+# The last of H.264's types altogether: 24-31 are the aggregation and fragmentation
+# headers plus the reserved range, none of which is a NAL a fragment could reassemble
+# into -- the reconstructed type below has to stay under the aggregate marker.
+_H264_RESERVED_TYPE_MAX = 31
 
 # Bytes each header takes before its payload: an H.264 NAL header is one byte where HEVC's is
 # two, and a fragmented packet carries one more byte of FU header on top of that.
@@ -71,22 +81,33 @@ _HEVC_FU_HEADER = 3
 # H.264 profile in one reading and HEVC's layer id and temporal id in the other.
 _DETECTION_BYTES = 2
 
-# The `profile_idc` values the H.264 specification has ever assigned, read as an SPS's second
-# byte. Requiring one is what stops an HEVC IDR from claiming an H.264 SPS: 0x27 is
-# nal_unit_type 7 to one codec and IDR_W_RADL to the other, and there is no profile number that
-# is also a plausible layer-and-temporal-id byte for a single-layer stream.
-_H264_PROFILES = frozenset(
-    (44, 66, 77, 83, 86, 88, 100, 110, 118, 122, 128, 134, 135, 138, 139, 244)
-)
+# The `profile_idc` values the H.264 specification has ever assigned live in h264.py
+# (imported below), so the detector and the structural validator share one list
+# without an import cycle.
 
 # The fixed part of an RTP header, before any CSRC list or extension. Only the payload type and
 # the version are read from it here, and the version is 2 in every RTP packet this bridge sees.
 _RTP_HEADER_BYTES = 12
 _RTP_VERSION = 2
+# The sequence field is sixteen bits, and a modular delta at or above half the range reads as
+# a packet that arrived after a newer one -- the same line pyezvizapi's continuity draws.
+_RTP_SEQUENCE_HALF = 0x8000
+
+# The start and end bits of a FU header, H.264's and HEVC's alike. A packet carrying both
+# claims to be a whole NAL wearing a fragment header, which RFC 6184 5.8 and RFC 7798 4.4.3
+# both forbid.
+_FU_START_END_BITS = 0xC0
 
 # A NAL this large is not one these cameras send, and the bound is what keeps a stream that
 # never signals the end of a fragment from growing without limit.
 _MAX_NAL_BYTES = 4 * 1024 * 1024
+
+# How many SSRC-and-payload-type routes the continuity state tracks. The SSRC field comes
+# from the relay, and an unbounded per-source table would let a sender stamp a fresh source
+# onto every packet and grow the depacketizer's memory for as long as the stream runs; the
+# cameras this bridge serves use one or two routes, and an evicted route starts its count
+# over, which costs a single spurious verdict and nothing else.
+_MAX_CONTINUITY_KEYS = 8
 
 # Payload bytes kept per type for the breakdown. Enough to name a codec from its own header --
 # an ADTS frame, a G.711 sample, a NAL unit -- and not enough to keep a packet.
@@ -293,12 +314,26 @@ def parameter_sets(packets: Sequence[bytes], codec: str, payload_type: int) -> b
             stream += chunk
     depacketizer.flush()
     prelude = bytearray()
-    rest = bytes(stream)
-    while (unit := _annex_b_head(rest)) is not None:
+    # One pass with an integer offset, never re-slicing: the scan used to cut the rest of
+    # the buffer out once per unit (`rest = rest[...]`), which over the 4 MiB the
+    # parameter-set wait may buffer is O(units x bytes) of copying -- minutes of work a
+    # sender controls the shape of, done between one abort check and the next. `find`
+    # never copies and the offset only moves forward, so the work is the buffer's size
+    # however many units it holds (M-7).
+    offset = 0
+    while (start := stream.find(_START_CODE, offset)) >= 0:
+        end = stream.find(_START_CODE, start + len(_START_CODE))
+        unit = (
+            stream[start + len(_START_CODE) :]
+            if end < 0
+            else stream[start + len(_START_CODE) : end]
+        )
         if _is_parameter_set(unit, codec):
             prelude += _START_CODE
             prelude += unit
-        rest = rest[rest.find(_START_CODE) + len(unit) + len(_START_CODE) :]
+        if end < 0:
+            break
+        offset = end
     return bytes(prelude)
 
 
@@ -312,21 +347,38 @@ def _annex_b_head(stream: bytes) -> bytes | None:
     return body if end < 0 else body[:end]
 
 
-def _is_parameter_set(unit: bytes, codec: str) -> bool:
+def _is_parameter_set(unit: bytes, codec: str) -> bool:  # noqa: PLR0911 - one exit per codec branch
     """One Annex-B NAL unit, judged as a parameter set of the codec already named."""
     if not unit:
         return False
     if codec == H264:
-        return unit[0] & 0x1F in (_H264_SPS, _H264_PPS)
+        # The header byte alone false-passes on an encrypted body often enough to
+        # matter: the type byte stays clear under encryption, and a ciphertext
+        # second byte lands in the profile set ~6% of the time -- which used to get
+        # ciphertext cached and served as a join prelude. The set must read
+        # structurally, the way HEVC sets have always had to (hevc.unit_problem).
+        if unit[0] & 0x1F == _H264_SPS:
+            return sps_problem(unit) is None
+        if unit[0] & 0x1F == _H264_PPS:
+            return pps_problem(unit) is None
+        return False
     if len(unit) < _HEVC_NAL_HEADER:
         return False
     first, second = unit[0], unit[1]
-    return (
-        not first & 0x80
-        and (first >> 1) & 0x3F in (_HEVC_VPS, _HEVC_SPS, _HEVC_PPS)
-        and not first & 0x01
-        and second & 0x07 != 0
-    )
+    kind = _HEVC_KINDS.get((first >> 1) & 0x3F)
+    if (
+        kind is None
+        or first & 0x80
+        or first & 0x01
+        or second & 0x07 == 0
+    ):
+        return False
+    # Structural, like the H.264 branch above: the clear two-byte header names
+    # the set on an encrypted stream too, and only the body says whether it
+    # reads. (The comment once claimed this branch already validated while it
+    # did not -- F12 -- and a future caller must not have to know which callers
+    # check first.)
+    return unit_problem(kind, unit) is None
 
 
 class RtpDepacketizer:
@@ -335,6 +387,13 @@ class RtpDepacketizer:
     Stateful by necessity: a fragmented NAL exists only once its last fragment has arrived.
     One instance per session, bound to one codec, which is what lets the fragment header be
     read the one way that codec defines instead of being inferred per packet.
+
+    The fragment is also continuity-checked, the way pyezvizapi's `RtpVideoDepacketizer`
+    checks it: a continuation that arrives after a sequence gap, under a new timestamp, from
+    another SSRC, or naming another NAL is not the next piece of the one being reassembled,
+    and appending it anyway is how a NAL with holes in it reaches FFmpeg wearing a valid
+    header (M-6). The relay payload is untrusted input; the sequence, timestamp and SSRC
+    fields are no exception.
     """
 
     def __init__(self, codec: str, *, payload_type: int | None = None) -> None:
@@ -356,6 +415,21 @@ class RtpDepacketizer:
         # stream.
         self._types: dict[int | None, PayloadTypeStat] = {}
         self._fragment: bytearray | None = None
+        # The SSRC and timestamp of the RTP packet that opened the fragment: a continuation
+        # from another source or another instant is not this NAL's next piece, and these two
+        # fields are what tell it apart.
+        self._fragment_ssrc: int | None = None
+        self._fragment_timestamp: int | None = None
+        # Per SSRC and payload type, the last sequence number and the identity of the packet
+        # that carried it. The type is part of the key because this camera family numbers its
+        # streams separately even when they share an SSRC -- the CS-C8c's metadata counts its
+        # own while sitting on the video's source id -- and a per-SSRC counter alone would
+        # read the video as reordered after any metadata burst, dropping the very SPS this
+        # module exists to catch. pyezvizapi's `RtpVideoDepacketizer` makes the same split
+        # for the streams that need it.
+        self._continuity: dict[
+            tuple[int, int | None], tuple[int, tuple[int, bool, bytes]]
+        ] = {}
 
     @property
     def payload_types(self) -> tuple[PayloadTypeStat, ...]:
@@ -381,6 +455,11 @@ class RtpDepacketizer:
         # read here rather than in the unwrap because a header the unwrap rejects is a drop
         # above, not a payload type this session has to report on.
         self._account(_payload_type(packet), packet, payload)
+        # The continuity verdict is computed for every packet the unwrap accepted, whatever
+        # its type: a stream that shares this SSRC consumes the same sequence numbers, and
+        # not watching them is how a gap goes unnoticed. Only this elementary stream's own
+        # packets can discard its fragment, though -- the routes are keyed by type.
+        verdict, ssrc, timestamp = self._continuity_of(packet, payload)
         if not payload:
             # A packet with metadata in its header extension and no media at all. The CS-C8c
             # sends two of these before its first NAL; they are not an error, not video, and
@@ -392,13 +471,75 @@ class RtpDepacketizer:
             # a malformed packet is dropped, not "another payload type".
             self.skipped += 1
             return b""
+        if verdict in ("gap", "conflict"):
+            # A lost packet, or a sequence number re-used for different bytes: the fragment
+            # being reassembled has a hole in it that nothing arriving later can fill, and
+            # the counter is what makes that loss a number rather than silence.
+            self._discard_fragment()
+        if verdict not in ("first", "next", "gap"):
+            # A duplicate is a retransmission of a packet already read, a reordered packet
+            # arrived after a newer one (its route's state is not advanced, so a late packet
+            # never becomes the head), and a conflict re-used a sequence with different
+            # bytes: none of them is this stream's next packet, and none contributes media.
+            return b""
+        if self._fragment is not None:
+            if self._fragment_ssrc != ssrc:
+                # A continuation from another source: the open fragment belongs to the
+                # packet that started it, and another SSRC is another stream entirely.
+                self._discard_fragment()
+            elif self._fragment_timestamp != timestamp:
+                # The RTP timestamp is the sampling instant of the NAL being carried, so a
+                # different one mid-fragment is a NAL boundary this stream never delivered:
+                # the fragment is the previous NAL's, and it can no longer be completed.
+                self._discard_fragment()
         if self.codec == H264:
-            return self._h264(payload)
-        return self._hevc(payload)
+            return self._h264(payload, ssrc=ssrc, timestamp=timestamp)
+        return self._hevc(payload, ssrc=ssrc, timestamp=timestamp)
+
+    def _continuity_of(self, packet: bytes, payload: bytes) -> tuple[str, int, int]:
+        """One packet's RTP continuity verdict, with the SSRC and timestamp it arrived under.
+
+        The verdicts are pyezvizapi's `RtpVideoDepacketizer._continuity`, matched so both
+        implementations answer the same question the same way: `first` and `next` are
+        packets in order, `gap` lost one or more of this route's packets, `duplicate` is a
+        packet already seen byte for byte, `reordered` arrived after a newer one, and
+        `conflict` re-used a sequence number with different bytes. Nothing in this module
+        trusts the relay's length fields; the header fields are no exception, and the
+        sequence number is the one place where trusting them would splice two NALs into
+        one.
+        """
+        sequence = int.from_bytes(packet[2:4], "big")
+        timestamp = int.from_bytes(packet[4:8], "big")
+        ssrc = int.from_bytes(packet[8:12], "big")
+        key = (ssrc, _payload_type(packet))
+        identity = (timestamp, bool(packet[1] & 0x80), payload)
+        previous = self._continuity.get(key)
+        if previous is None:
+            self._remember(key, sequence, identity)
+            return "first", ssrc, timestamp
+        last_sequence, last_identity = previous
+        delta = (sequence - last_sequence) & 0xFFFF
+        if delta == 0:
+            if last_identity == identity:
+                return "duplicate", ssrc, timestamp
+            return "conflict", ssrc, timestamp
+        if delta >= _RTP_SEQUENCE_HALF:
+            # Modular arithmetic, so a wrap at 65536 packets still reads as one step.
+            return "reordered", ssrc, timestamp
+        self._remember(key, sequence, identity)
+        return ("gap" if delta > 1 else "next"), ssrc, timestamp
+
+    def _remember(
+        self, key: tuple[int, int | None], sequence: int, identity: tuple[int, bool, bytes]
+    ) -> None:
+        """Advance one route's continuity state, evicting the oldest route at the cap."""
+        if key not in self._continuity and len(self._continuity) >= _MAX_CONTINUITY_KEYS:
+            self._continuity.pop(next(iter(self._continuity)))
+        self._continuity[key] = (sequence, identity)
 
     # -- H.264 (RFC 6184) --------------------------------------------------------
 
-    def _h264(self, payload: bytes) -> bytes:
+    def _h264(self, payload: bytes, *, ssrc: int, timestamp: int) -> bytes:
         if payload[0] & 0x80:
             self._drop()
             return b""
@@ -408,28 +549,51 @@ class RtpDepacketizer:
         if nal_type == _H264_STAP_A:
             return self._aggregate(payload, offset=1)
         if nal_type == _H264_FU_A:
-            return self._h264_fragment(payload)
+            return self._h264_fragment(payload, ssrc=ssrc, timestamp=timestamp)
         # 0 is unspecified and 25-27, 29-31 are reserved or the FU-B form this does not read.
         self._drop()
         return b""
 
-    def _h264_fragment(self, payload: bytes) -> bytes:
+    def _h264_fragment(self, payload: bytes, *, ssrc: int, timestamp: int) -> bytes:  # noqa: PLR0911 - one per way a fragment can be refused
         if len(payload) < _H264_FU_HEADER:
             self._drop()
             return b""
         fu_header = payload[1]
+        if fu_header & _FU_START_END_BITS == _FU_START_END_BITS:
+            # RFC 6184 5.8 has no packet that is both a start and an end: S=E=1 claims a
+            # whole NAL wearing a fragment header, and emitting one would hand FFmpeg a
+            # header reconstructed from bytes that never said what the NAL was (RTP-03).
+            self._drop()
+            return b""
         if fu_header & 0x80:
+            nal_type = fu_header & 0x1F
+            if nal_type == 0 or _H264_STAP_A <= nal_type <= _H264_RESERVED_TYPE_MAX:
+                # The reconstructed type has to be one a NAL can have: 0 is
+                # unspecified (the single-NAL path drops it, so a fragment must
+                # not reassemble into it either -- F15), 24-31 are the aggregate
+                # and fragmentation types themselves, which no fragment
+                # reassembles into, and the rest of that range is reserved (RTP-03).
+                self._drop()
+                return b""
             if self._fragment is not None:
                 # A NAL started before the previous one ended: those bytes are gone, and the
                 # counter is what makes the loss visible instead of silent.
-                self._drop()
+                self._discard_fragment()
             # Start: reconstruct the NAL header the fragments were split from, which is the
             # FU indicator's F and NRI plus the FU header's type (RFC 6184 5.8).
-            self._fragment = bytearray(((payload[0] & 0xE0) | (fu_header & 0x1F),))
+            self._fragment = bytearray(((payload[0] & 0xE0) | nal_type,))
+            self._fragment_ssrc = ssrc
+            self._fragment_timestamp = timestamp
         elif self._fragment is None:
             # Mid-fragment with no start seen: the beginning was lost, and RFC 6184 requires
             # the fragments of a NAL to be consecutive, so there is nothing to attach it to.
             self._drop()
+            return b""
+        elif self._fragment[0] != (payload[0] & 0xE0) | (fu_header & 0x1F):
+            # A continuation naming a different NAL than the one being reassembled: the
+            # fragments of two NALs interleaved on one route, and appending would splice
+            # them into a unit that never existed (RTP-03).
+            self._discard_fragment()
             return b""
         if not self._append(payload[2:]):
             return b""
@@ -437,7 +601,7 @@ class RtpDepacketizer:
 
     # -- HEVC (RFC 7798) ---------------------------------------------------------
 
-    def _hevc(self, payload: bytes) -> bytes:
+    def _hevc(self, payload: bytes, *, ssrc: int, timestamp: int) -> bytes:
         if len(payload) < _HEVC_NAL_HEADER or payload[0] & 0x80:
             self._drop()
             return b""
@@ -447,27 +611,48 @@ class RtpDepacketizer:
         if nal_type == _HEVC_AP:
             return self._aggregate(payload, offset=2)
         if nal_type == _HEVC_FU:
-            return self._hevc_fragment(payload)
+            return self._hevc_fragment(payload, ssrc=ssrc, timestamp=timestamp)
         self._drop()
         return b""
 
-    def _hevc_fragment(self, payload: bytes) -> bytes:
+    def _hevc_fragment(self, payload: bytes, *, ssrc: int, timestamp: int) -> bytes:  # noqa: PLR0911 - one per way a fragment can be refused
         if len(payload) < _HEVC_FU_HEADER:
             self._drop()
             return b""
         fu_header = payload[2]
+        if fu_header & _FU_START_END_BITS == _FU_START_END_BITS:
+            # The same forbidden S=E=1 as H.264's, RFC 7798 4.4.3 (RTP-03).
+            self._drop()
+            return b""
         if fu_header & 0x80:
-            if self._fragment is not None:
+            nal_type = fu_header & 0x3F
+            if nal_type >= _HEVC_AP:
+                # 48 is the aggregation type, 49 this one, and the rest of the range is
+                # reserved: none is a NAL a fragment could reassemble into (RTP-03).
                 self._drop()
+                return b""
+            if self._fragment is not None:
+                self._discard_fragment()
             # Start: F and the top bit of the layer id survive from the payload header, the
             # type comes from the FU header, and the rest of the layer id and the temporal id
             # are payload[1] (RFC 7798 4.4.3).
             self._fragment = bytearray(
-                ((payload[0] & 0x81) | ((fu_header & 0x3F) << 1), payload[1])
+                ((payload[0] & 0x81) | (nal_type << 1), payload[1])
             )
+            self._fragment_ssrc = ssrc
+            self._fragment_timestamp = timestamp
         elif self._fragment is None:
             self._drop()
             return b""
+        else:
+            # A continuation has to name the same NAL the open fragment does: F and the
+            # layer id's top bit in payload[0], the rest of the header in payload[1], and
+            # the type in the FU header. Anything else is another NAL's fragment, and
+            # appending it would splice the two (RTP-03).
+            expected = (payload[0] & 0x81) | ((fu_header & 0x3F) << 1)
+            if self._fragment[0] != expected or self._fragment[1] != payload[1]:
+                self._discard_fragment()
+                return b""
         if not self._append(payload[3:]):
             return b""
         return self._emit_fragment() if fu_header & 0x40 else b""
@@ -495,15 +680,31 @@ class RtpDepacketizer:
             return False
         self._fragment += chunk
         if len(self._fragment) > _MAX_NAL_BYTES:
-            self._fragment = None
-            self._drop()
+            self._discard_fragment()
             return False
         return True
 
     def _emit_fragment(self) -> bytes:
         fragment = bytes(self._fragment or b"")
         self._fragment = None
+        self._fragment_ssrc = None
+        self._fragment_timestamp = None
         return _START_CODE + fragment
+
+    def _discard_fragment(self) -> None:
+        """Drop the fragment being reassembled, counting the media that was lost.
+
+        Every path here is a loss -- a sequence gap, a conflict, a start over an open NAL,
+        a continuation from another source or instant, one that names another NAL, one
+        that outgrew the size bound -- and this module's rule is that such a loss is a
+        number rather than silence.
+        """
+        if self._fragment is None:
+            return
+        self._fragment = None
+        self._fragment_ssrc = None
+        self._fragment_timestamp = None
+        self._drop()
 
     def flush(self) -> None:
         """Count a fragment the stream ended in the middle of.
@@ -512,9 +713,7 @@ class RtpDepacketizer:
         module's rule is that such a loss is a number rather than silence. Called once, when
         the session stops feeding the depacketizer.
         """
-        if self._fragment is not None:
-            self._fragment = None
-            self._drop()
+        self._discard_fragment()
 
     def _account(self, payload_type: int | None, packet: bytes, payload: bytes) -> None:
         """Count one packet under its payload type, keeping the first bytes of each kind."""
@@ -599,8 +798,21 @@ def adts_frame(unit: bytes, config: int = AAC_LC_16K_MONO) -> bytes:
     Buffer fullness is written as its 0x7FF "unknown" code and the raw data block count as
     zero. Neither carries anything for a stream being remuxed, and any other value would be an
     invented measurement in a header that FFmpeg has no reason to disbelieve.
+
+    Raises ValueError for an Access Unit that does not fit the header's 13-bit frame length
+    or for a config whose object type the two profile bits cannot hold: the callers gate on
+    the same bounds before framing, and this is defense in depth for the function that would
+    otherwise silently build a frame the field cannot describe -- a length truncated by its
+    own header, or a profile shifted below the field's range (RTP-04).
     """
-    profile = ((config >> _AAC_OBJECT_TYPE_SHIFT) & 0x1F) - 1
+    if len(unit) > _ADTS_MAX_AU_BYTES:
+        raise ValueError(
+            f"an Access Unit of {len(unit)} bytes does not fit the ADTS 13-bit frame length"
+        )
+    object_type = (config >> _AAC_OBJECT_TYPE_SHIFT) & 0x1F
+    if not 1 <= object_type <= _ADTS_MAX_OBJECT_TYPE:
+        raise ValueError(f"AudioSpecificConfig {config:#06x} is not an ADTS profile")
+    profile = object_type - 1
     frequency = (config >> _AAC_FREQUENCY_SHIFT) & 0x0F
     channels = (config >> _AAC_CHANNELS_SHIFT) & 0x07
     length = len(unit) + _ADTS_HEADER_BYTES
